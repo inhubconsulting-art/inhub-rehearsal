@@ -35,6 +35,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
         startedAt={session.started_at}
         timeLimitSec={effectiveTimeLimit(cohort, content)}
         initialEmotion={session.current_emotion ?? content.persona.initialEmotion}
+        initialMood={session.current_mood ?? null}
       />
     </>
   );

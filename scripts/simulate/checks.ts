@@ -78,9 +78,8 @@ export function detectAnomalies(r: SessionRecord, sc: SimCase): Anomaly[] {
   for (const t of r.turns) {
     if (t.error) add("TURN_ERROR", t.error, t.turn);
     if (t.classifierFailed && !t.error) add("CLASSIFIER_FALLBACK", "판단 결과 없음 → 대체값 사용", t.turn);
-    if (Math.abs(t.emotionDelta) >= 2) add("EMOTION_JUMP", `감정 ${t.prevEmotion} → ${t.emotion} (${t.state?.reason ?? ""})`, t.turn);
-    if (t.rawEmotion != null && (t.rawEmotion !== Math.round(t.rawEmotion) || t.rawEmotion < 0 || t.rawEmotion > 4))
-      add("EMOTION_RAW_INVALID", `판단 AI 값 ${t.rawEmotion} → ${t.emotion}`, t.turn);
+    if (Math.abs(t.emotionDelta) >= 2) add("EMOTION_JUMP", `감정 ${t.prevEmotion} → ${t.emotion} (${t.prevMood}→${t.mood}점, ${t.state?.reason ?? ""})`, t.turn);
+
     if (t.state?.resolved) seenResolved = true;
     else if (seenResolved && t.state && !t.state.resolved) add("RESOLVED_FLIP", `해결 → 미해결 (${t.state.reason})`, t.turn);
 

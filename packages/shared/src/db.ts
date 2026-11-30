@@ -113,6 +113,9 @@ export interface SessionRow {
   turn_count: number;
   current_emotion: number | null;
   peak_emotion: number | null;
+  /** 고객 감정 점수 0~100 (마이그레이션 20261130000000 전에는 없음 → current_emotion 단계에서 환산) */
+  current_mood?: number | null;
+  peak_mood?: number | null;
   openai_call_id: string | null;
   last_activity_at: string;
   usage: Record<string, number>;
@@ -137,6 +140,8 @@ export interface MessageRow {
   role: "learner" | "customer";
   content: string;
   emotion: number | null;
+  /** 고객 감정 점수 0~100 (마이그레이션 전에는 없음) */
+  mood?: number | null;
   created_at: string;
 }
 

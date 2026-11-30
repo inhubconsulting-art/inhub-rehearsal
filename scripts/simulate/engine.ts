@@ -19,8 +19,12 @@ import {
   buildClassifierPrompt,
   buildCustomerInstructions,
   buildEvaluationPrompt,
-  clampEmotion,
-  CustomerStateSchema,
+  CustomerJudgmentSchema,
+  fallbackJudgment,
+  moodToStage,
+  stageToMood,
+  toCustomerState,
+  type CustomerJudgment,
   decideTurnOutcome,
   EvaluationResultSchema,
   gradeFromScore,
@@ -100,6 +104,7 @@ export async function runSession(args: {
     peakEmotion: content.persona.initialEmotion,
     finalEmotion: content.persona.initialEmotion,
     emotionPath: [content.persona.initialEmotion],
+    moodPath: [stageToMood(content.persona.initialEmotion)],
     resolvedAtTurn: null,
     handoff: null,
     messages: [],
@@ -115,7 +120,8 @@ export async function runSession(args: {
 
   // ----- 메모리 속 '세션 행' (DB sessions 표 대신) -----
   let clockMs = 0; // 가상 시계 (대화 시작 후 경과 ms)
-  let currentEmotion: number | null = null; // sessions.current_emotion (처음엔 비어 있음)
+  let currentMood: number | null = null; // sessions.current_mood (처음엔 비어 있음 → 시작 감정에서 환산)
+  const nowMood = () => currentMood ?? stageToMood(content.persona.initialEmotion);
   let resolvedAtMs: number | null = null; // sessions.resolved_at
   let seq = 0;
   const messages: SessionMessage[] = rec.messages;
@@ -234,10 +240,14 @@ export async function runSession(args: {
         customerLatencyMs: null,
         classifierLatencyMs: null,
         learnerSimLatencyMs: learnerLatency,
-        prevEmotion: currentEmotion ?? content.persona.initialEmotion,
+        prevEmotion: moodToStage(nowMood()),
         rawEmotion: null,
-        emotion: currentEmotion ?? content.persona.initialEmotion,
+        emotion: moodToStage(nowMood()),
         emotionDelta: 0,
+        prevMood: nowMood(),
+        mood: nowMood(),
+        moodDelta: 0,
+        events: [],
         state: null,
         classifierFailed: false,
         wrapUpDirectiveActive: resolvedAtMs != null,
@@ -259,7 +269,7 @@ export async function runSession(args: {
       const learnerTurns = history.filter((m) => m.role === "learner").length;
       const instructions =
         buildCustomerInstructions(content, "text") +
-        buildTurnDirectives({ emotion: currentEmotion ?? content.persona.initialEmotion, wrapUp: resolvedAtMs != null, learnerTurns });
+        buildTurnDirectives({ mood: nowMood(), wrapUp: resolvedAtMs != null, learnerTurns });
       const learnerTurnsSinceWrapUp =
         resolvedAtMs != null ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > startedAtMs + resolvedAtMs!).length : 0;
       t.learnerTurns = learnerTurns;
@@ -295,28 +305,25 @@ export async function runSession(args: {
       const lines: TranscriptLine[] = messages.map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
 
       // 4단계: 고객 상태 판단 (lib/openai.ts classifyCustomerState 와 같음: 최근 12줄만)
-      const prevEmotion = currentEmotion ?? content.persona.initialEmotion;
+      //   판단 AI는 사건만 고르고, 감정 점수는 가중치 표(mood.ts)로 계산합니다.
+      const prevMood = nowMood();
+      const prevEmotion = moodToStage(prevMood);
       let state: CustomerState;
       try {
         const res = await llm.call({
           kind: "classifier",
           model: cfg.models.classifier,
           reasoningEffort: cfg.serviceReasoning,
-          input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion),
-          schema: CustomerStateSchema,
+          input: buildClassifierPrompt(content, lines.slice(-12)),
+          schema: CustomerJudgmentSchema,
           schemaName: "customer_state",
           hint: { caseId: sc.id, learnerText: action.text, customerText: reply, prevEmotion, learnerTurns, handoffStatus: rec.handoff?.status ?? null },
         });
         svcTok(res.inputTokens, res.outputTokens);
         t.classifierLatencyMs = res.latencyMs;
-        const parsed = res.parsed as CustomerState | null;
-        if (parsed) {
-          t.rawEmotion = parsed.emotion;
-          state = { ...parsed, emotion: clampEmotion(parsed.emotion) };
-        } else {
-          t.classifierFailed = true;
-          state = { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, reason: "판단 실패" };
-        }
+        const parsed = res.parsed as CustomerJudgment | null;
+        if (!parsed) t.classifierFailed = true;
+        state = toCustomerState(parsed ?? fallbackJudgment(), prevMood, content.persona.patience);
       } catch (e) {
         // 서비스에서는 이 경우 전체 턴이 오류 처리됨(고객 답변은 이미 저장됨)
         t.error = `상태 판단 오류: ${errMsg(e)}`;
@@ -327,8 +334,13 @@ export async function runSession(args: {
       t.prevEmotion = prevEmotion;
       t.emotion = state.emotion;
       t.emotionDelta = state.emotion - prevEmotion;
-      currentEmotion = state.emotion; // setCustomerEmotion
+      t.prevMood = prevMood;
+      t.mood = state.mood;
+      t.moodDelta = state.moodDelta;
+      t.events = state.moodBreakdown;
+      currentMood = state.mood; // setCustomerMood
       rec.emotionPath.push(state.emotion);
+      rec.moodPath.push(state.mood);
 
       // 5단계: 종료 규칙
       const outcome = decideTurnOutcome({

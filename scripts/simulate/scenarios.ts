@@ -2,12 +2,13 @@
  * ===== 쉬운 설명 =====
  * 무엇: 테스트할 시나리오와 표현 목록(쿠션어·금지어 등)을 읽어 옵니다.
  *   - db  : 운영 Supabase 에서 '공개' 시나리오의 현재 버전과 켜진 표현 목록을 읽기만 합니다(쓰기 없음).
- *   - seed: 인터넷 없이 supabase/seed.sql 의 기본 시나리오 4개와 마이그레이션의 기본 표현 목록을 씁니다.
+ *   - seed: 인터넷 없이 supabase/seed.sql 의 기본 시나리오 4개 + 마이그레이션 파일에 들어 있는 시나리오(예: 공단 시나리오)와
+ *           마이그레이션의 기본 표현 목록을 씁니다. 운영 DB에 아직 넣지 않은 새 시나리오를 미리 시험할 때 씁니다.
  * 언제: 시뮬레이션 시작 시 한 번.
  * 리뷰 포인트: 운영 DB 를 '읽기'만 하는지 확인하세요(GET 요청만 사용).
  * =====================
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LEXICON_CATEGORIES, ScenarioContentSchema, type Lexicon } from "../../packages/shared/src/index.ts";
 import type { SimScenario } from "./types.ts";
@@ -52,7 +53,10 @@ export async function loadFromDb(url: string, key: string, includeDrafts: boolea
 }
 
 export function loadFromSeed(repoRoot: string): { scenarios: SimScenario[]; lexicon: Lexicon } {
-  const sql = readFileSync(join(repoRoot, "supabase", "seed.sql"), "utf8");
+  // 쉬운 설명: seed.sql 과, 시나리오를 넣는 마이그레이션 파일들($json$ 블록이 있는 파일)을 모두 읽습니다.
+  const migDir = join(repoRoot, "supabase", "migrations");
+  const files = [join(repoRoot, "supabase", "seed.sql"), ...readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort().map((f) => join(migDir, f))];
+  const sql = files.map((f) => readFileSync(f, "utf8")).join("\n");
   const scenarios: SimScenario[] = [];
   const re = /\('([0-9a-f-]{36})',\s*(\d+),\s*\$json\$([\s\S]*?)\$json\$/g;
   for (const m of sql.matchAll(re)) {

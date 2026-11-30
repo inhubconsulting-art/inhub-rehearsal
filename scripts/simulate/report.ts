@@ -33,7 +33,7 @@ const SESSION_HEADER = [
   "run_id", "session_id", "scenario_id", "scenario_version", "scenario_title", "industry", "difficulty", "case_id", "case_label", "repeat",
   "participant_id", "participant_name", "participant_career", "participant_job",
   "end_reason", "ended_by", "learner_turns", "customer_turns", "duration_sec", "time_limit_sec", "max_turns",
-  "initial_emotion", "peak_emotion", "final_emotion", "emotion_path", "wrapup_turn", "handoff_status", "handoff_pending_turn", "handoff_target", "handoff_memo",
+  "initial_emotion", "peak_emotion", "final_emotion", "emotion_path", "mood_path", "wrapup_turn", "handoff_status", "handoff_pending_turn", "handoff_target", "handoff_memo",
   "eval_ran", "eval_attempts", "total_score", "grade", "ai_grade", "competency_scores", "checklist_done", "checklist_total",
   "missed_missing", "missed_wrong", "handoff_review_needed", "handoff_review_done", "recommendation", "one_line_summary",
   "dropped_quotes", "quote_text_mismatches",
@@ -50,7 +50,7 @@ function sessionRow(r: SessionRecord): unknown[] {
     r.runId, r.sessionId, r.scenario.id, r.scenario.version, r.scenario.title, r.scenario.industry, r.scenario.difficulty, r.caseId, r.caseLabel, r.repeat,
     r.participant.id, r.participant.name, r.participant.career, r.participant.job,
     r.endReason, r.endedBy, r.messages.filter((m) => m.role === "learner").length, r.messages.filter((m) => m.role === "customer").length, r.durationSec, r.timeLimitSec, r.maxTurns,
-    r.initialEmotion, r.peakEmotion, r.finalEmotion, r.emotionPath.join(">"), r.resolvedAtTurn, r.handoff?.status ?? "", r.handoff?.pendingAtTurn ?? "", r.handoff?.target ?? "", r.handoff?.memo ?? "",
+    r.initialEmotion, r.peakEmotion, r.finalEmotion, r.emotionPath.join(">"), (r.moodPath ?? []).join(">"), r.resolvedAtTurn, r.handoff?.status ?? "", r.handoff?.pendingAtTurn ?? "", r.handoff?.target ?? "", r.handoff?.memo ?? "",
     r.evaluation.ran, r.evaluation.attempts.length, ev?.totalScore ?? "", ev?.grade ?? "", r.evaluation.aiGrade ?? "",
     ev ? ev.competencyScores.map((c) => `${c.competency}:${c.score}`).join(" ") : "",
     ev ? ev.checklist.filter((c) => c.done).length : "", ev ? ev.checklist.length : "",
@@ -67,7 +67,7 @@ function sessionRow(r: SessionRecord): unknown[] {
 const TURN_HEADER = [
   "run_id", "session_id", "scenario_title", "case_id", "participant_name", "turn", "learner_seq", "customer_seq", "learner_at_sec", "customer_at_sec",
   "learner_text", "customer_text", "customer_latency_ms", "classifier_latency_ms",
-  "prev_emotion", "raw_emotion", "emotion", "emotion_delta", "resolved", "end_conversation", "learner_closing", "handoff_accepted", "classifier_reason",
+  "prev_emotion", "raw_emotion", "emotion", "emotion_delta", "prev_mood", "mood", "mood_delta", "mood_events", "resolved", "end_conversation", "learner_closing", "handoff_accepted", "classifier_reason",
   "wrapup_directive_active", "learner_turns", "learner_turns_since_wrapup", "outcome_end_reason", "outcome_start_wrapup", "outcome_handoff_pending", "handoff_banner", "classifier_failed", "error", "anomaly_codes",
 ];
 
@@ -75,7 +75,7 @@ function turnRows(r: SessionRecord): unknown[][] {
   return r.turns.map((t) => [
     r.runId, r.sessionId, r.scenario.title, r.caseId, r.participant.name, t.turn, t.learnerSeq, t.customerSeq, t.learnerAtSec, t.customerAtSec,
     t.learnerText, t.customerText, t.customerLatencyMs, t.classifierLatencyMs,
-    t.prevEmotion, t.rawEmotion, t.emotion, t.emotionDelta, t.state?.resolved, t.state?.endConversation, t.state?.learnerClosing, t.state?.handoffAccepted, t.state?.reason,
+    t.prevEmotion, t.rawEmotion, t.emotion, t.emotionDelta, t.prevMood, t.mood, t.moodDelta, (t.events ?? []).map((e) => `${e.id}${e.points >= 0 ? "+" : ""}${e.points}`).join(" "), t.state?.resolved, t.state?.endConversation, t.state?.learnerClosing, t.state?.handoffAccepted, t.state?.reason,
     t.wrapUpDirectiveActive, t.learnerTurns, t.learnerTurnsSinceWrapUp, t.outcome?.endReason ?? "", t.outcome?.startWrapUp, t.outcome?.handoffPending, t.handoffBannerShown, t.classifierFailed, t.error ?? "",
     r.anomalies.filter((a) => a.turn === t.turn).map((a) => a.code).join(" "),
   ]);
@@ -236,7 +236,7 @@ function sessionDetail(r: SessionRecord): string {
       return `<tr><td class="num">${t.turn}<div class="mute">${t.learnerAtSec}s</div></td>
 <td class="l">${esc(t.learnerText)}</td>
 <td class="c">${esc(t.customerText ?? "")}${t.customerLatencyMs != null ? `<div class="mute">${(t.customerLatencyMs / 1000).toFixed(1)}초${t.wrapUpDirectiveActive ? " · 마무리 지시 붙음" : ""}</div>` : ""}</td>
-<td>${t.prevEmotion}→<b>${t.emotion}</b>${t.emotionDelta ? ` (${t.emotionDelta > 0 ? "+" : ""}${t.emotionDelta})` : ""}<div class="mute">${esc(emoLabel(t.emotion))}${t.rawEmotion != null && t.rawEmotion !== t.emotion ? ` · 원값 ${t.rawEmotion}` : ""}</div></td>
+<td>${t.prevMood ?? "-"}→<b>${t.mood ?? "-"}점</b>${t.moodDelta ? ` (${t.moodDelta > 0 ? "+" : ""}${t.moodDelta})` : ""}<div class="mute">${esc(emoLabel(t.emotion))}${(t.events ?? []).length ? ` · ${esc((t.events ?? []).map((e) => `${e.id}${e.points >= 0 ? "+" : ""}${e.points}`).join(", "))}` : ""}</div></td>
 <td>${st ? `${st.resolved ? '<span class="pill green">해결</span>' : ""}${st.endConversation ? '<span class="pill red">고객 종료</span>' : ""}${st.learnerClosing ? '<span class="pill gray">상담원 인사</span>' : ""}${st.handoffAccepted ? '<span class="pill amber">이관 수락</span>' : ""}<div class="mute">${esc(st.reason)}</div>` : '<span class="flag">판단 없음</span>'}</td>
 <td>${out ? `${out.endReason ? `<b>종료: ${esc(endLabel(out.endReason))}</b>` : ""}${out.startWrapUp ? '<div class="pill amber">마무리 신호 시작</div>' : ""}${out.handoffPending ? '<div class="pill amber">연결 대기</div>' : ""}` : ""}<div class="mute">수강생 ${t.learnerTurns}턴${t.learnerTurnsSinceWrapUp ? ` · 신호 후 ${t.learnerTurnsSinceWrapUp}` : ""}</div></td>
 <td>${t.error ? `<div class="flag">${esc(t.error)}</div>` : ""}${flags.map((f) => `<div class="flag">${esc(f)}</div>`).join("")}</td></tr>`;
@@ -267,7 +267,7 @@ ${r.anomalies.length ? `<span class="pill amber">이상 ${r.anomalies.length}</s
 ${evHtml}
 <div class="box"><b>대화 분석</b><div class="mute">평균 응답 ${an?.avg_latency_sec ?? "-"}초 · 평균 발화 ${an?.avg_learner_chars ?? "-"}자 · 말 비중 ${an?.talk_ratio ?? "-"}</div><div class="mute">쿠션어 ${an?.cushion_count ?? "-"} · 사과 ${an?.apology_count ?? "-"} · 공감 ${an?.empathy_count ?? "-"} · 금지 ${an?.forbidden_count ?? "-"} · 필러 ${an?.filler_count ?? "-"}</div>
 ${r.handoff ? `<div class="mute">연결·이관: ${esc(r.handoff.status)} ${esc(r.handoff.target ?? "")}${r.handoff.memo ? `<br>메모: ${esc(r.handoff.memo)}` : ""}</div>` : ""}
-<div class="mute">감정 흐름 ${r.emotionPath.join(" → ")} · 마무리 신호 ${r.resolvedAtTurn ?? "-"}턴 · 비용 $${(r.costUsd.service + r.costUsd.simulator).toFixed(4)}</div></div>
+<div class="mute">감정 흐름 ${(r.moodPath ?? r.emotionPath).join(" → ")} · 마무리 신호 ${r.resolvedAtTurn ?? "-"}턴 · 비용 $${(r.costUsd.service + r.costUsd.simulator).toFixed(4)}</div></div>
 </div>
 <div class="wrap" style="margin-top:10px"><table class="turns"><thead><tr><th>턴</th><th>수강생</th><th>AI 고객</th><th>감정</th><th>판단 AI</th><th>종료 규칙</th><th>표시</th></tr></thead><tbody>${turnsHtml}</tbody></table></div>
 </div></details>`;

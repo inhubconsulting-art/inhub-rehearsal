@@ -10,8 +10,9 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import {
   buildClassifierPrompt,
-  clampEmotion,
-  CustomerStateSchema,
+  CustomerJudgmentSchema,
+  fallbackJudgment,
+  toCustomerState,
   ScenarioContentSchema,
   type CustomerState,
   type MessageRow,
@@ -93,19 +94,18 @@ export function addUsage(sessionId: string, delta: Record<string, number>): Prom
 export async function classifyCustomerState(
   content: ScenarioContent,
   lines: TranscriptLine[],
-  prevEmotion: number,
+  /** 직전 감정 점수 0~100 */
+  prevMood: number,
 ): Promise<{ state: CustomerState; usage: Record<string, number> }> {
   const res = await openai.responses.parse({
     model: env.classifierModel,
     ...(env.reasoningEffort ? { reasoning: { effort: env.reasoningEffort } } : {}),
-    input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion),
-    text: { format: zodTextFormat(CustomerStateSchema, "customer_state") },
+    input: buildClassifierPrompt(content, lines.slice(-12)),
+    text: { format: zodTextFormat(CustomerJudgmentSchema, "customer_state") },
   });
-  const p = res.output_parsed;
+  // 쉬운 설명: 판단 AI가 고른 사건으로 감정 점수(0~100)를 계산합니다(가중치: packages/shared/src/mood.ts).
   return {
-    state: p
-      ? { ...p, emotion: clampEmotion(p.emotion) }
-      : { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, reason: "판단 실패" },
+    state: toCustomerState(res.output_parsed ?? fallbackJudgment(), prevMood, content.persona.patience),
     usage: { text_input_tokens: res.usage?.input_tokens ?? 0, text_output_tokens: res.usage?.output_tokens ?? 0 },
   };
 }

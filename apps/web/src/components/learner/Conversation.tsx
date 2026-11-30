@@ -39,12 +39,15 @@ export function Conversation(props: {
   startedAt: string;
   timeLimitSec: number;
   initialEmotion: number;
+  /** 감정 점수 0~100 (없으면 단계만 표시) */
+  initialMood?: number | null;
 }) {
   const { sessionId, view } = props;
   const router = useRouter();
   const [mode, setMode] = useState<ConversationMode>(props.mode);
   const [lines, setLines] = useState<ChatLine[]>(props.initialMessages);
   const [emotion, setEmotion] = useState<number>(props.initialEmotion);
+  const [mood, setMood] = useState<number | null>(props.initialMood ?? null);
   const [draft, setDraft] = useState("");
   const [streaming, setStreaming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -106,11 +109,13 @@ export function Conversation(props: {
         const row = p.new as {
           status: string;
           current_emotion: number | null;
+          current_mood?: number | null;
           end_reason?: string | null;
           mode: ConversationMode;
           handoff?: { status?: string } | null;
         };
         if (row.current_emotion != null) setEmotion(row.current_emotion);
+        if (typeof row.current_mood === "number") setMood(row.current_mood);
         if (row.handoff?.status === "pending") setHandoffPending(true);
         // 쉬운 설명: 수강생이 직접 끝낸 게 아니면(고객이 끊음 등) 이유를 보여 준 뒤 리포트로 이동합니다.
         if (row.status !== "active") showEndNotice(row.end_reason, row.current_emotion);
@@ -203,6 +208,7 @@ export function Conversation(props: {
             setStreaming(null);
           } else if (msg.t === "state") {
             setEmotion(msg.emotion);
+            if (typeof msg.mood === "number") setMood(msg.mood);
             if (msg.handoffPending) setHandoffPending(true);
             // 쉬운 설명: 대화가 끝났으면 이유를 안내하고, 마지막 말을 읽을 시간을 둔 뒤 리포트로 이동합니다.
             if (msg.ended) showEndNotice(msg.endReason, msg.emotion);
@@ -364,7 +370,7 @@ export function Conversation(props: {
 
         {showBriefing && (
           <aside className="hidden w-80 shrink-0 space-y-5 overflow-y-auto border-l border-slate-200 bg-white p-4 md:block">
-            {view.showEmotionToLearner && <EmotionMeter level={emotion} />}
+            {view.showEmotionToLearner && <EmotionMeter level={emotion} score={mood} />}
             <BriefingCard view={view} compact onHandoff={ending ? undefined : openHandoff} />
           </aside>
         )}

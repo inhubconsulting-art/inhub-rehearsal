@@ -206,7 +206,7 @@ async function main() {
     const warn = rec.anomalies.filter((a) => a.severity !== "info").length;
     console.log(
       `[${String(recs.length).padStart(3)}/${jobs.length}] ${rec.scenario.title} · ${rec.caseId} ${rec.caseLabel} · ${participant.name}` +
-        ` → ${rec.endReason ?? "-"}(${rec.endedBy ?? "-"}) ${rec.turns.length}턴 감정 ${rec.emotionPath.join(">")}` +
+        ` → ${rec.endReason ?? "-"}(${rec.endedBy ?? "-"}) ${rec.turns.length}턴 감정 ${rec.moodPath.join(">")}점` +
         ` ${rec.evaluation.result ? `${rec.evaluation.result.totalScore}점` : "평가없음"}` +
         `${fails ? `  기대✗${fails}` : "  기대✓"}${warn ? `  이상${warn}` : ""}${rec.error ? `  오류: ${rec.error}` : ""}`,
     );

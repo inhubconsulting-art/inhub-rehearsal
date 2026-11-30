@@ -56,15 +56,18 @@ function classify(h: Record<string, unknown>) {
   const c = String(h.customerText ?? "");
   const prev = Number(h.prevEmotion ?? 1);
   const caseId = String(h.caseId ?? "");
-  let e = prev;
-  if (RUDE.test(l)) e += caseId.startsWith("C05") ? 2 : 1;
-  if (/규정상|담당이 아닙/.test(l)) e += 1;
-  if (/죄송|불편하셨/.test(l)) e -= 1;
+  // 쉬운 설명: 가짜 판단도 실제처럼 '사건'만 고릅니다(점수는 mood.ts 가 계산).
+  const events: string[] = [];
+  if (RUDE.test(l)) events.push(caseId.startsWith("C05") && prev >= 2 ? "rude_repeat" : "rude");
+  if (/규정상|담당이 아닙/.test(l)) events.push("rule_repeat");
+  if (/죄송|불편하셨/.test(l)) events.push("apology");
   const lt = Number(h.learnerTurns ?? 0);
   return {
-    emotion: Math.max(0, Math.min(4, e)),
+    events,
+    rudenessUnapologized: RUDE.test(l),
+    firstEscalationRequest: false,
     resolved: lt >= 3 && !RUDE.test(l) && !/규정상/.test(l),
-    endConversation: /(안녕히|수고하세요)/.test(c) || e >= 4,
+    endConversation: /(안녕히|수고하세요)/.test(c) || prev >= 4,
     learnerClosing: /좋은 하루/.test(l),
     handoffAccepted: /기다릴게요/.test(c),
     reason: "가짜 판단",

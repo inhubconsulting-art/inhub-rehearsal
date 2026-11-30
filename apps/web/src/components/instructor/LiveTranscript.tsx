@@ -28,6 +28,7 @@ export function LiveTranscript({ sessionId, initial, startedAt }: { sessionId: s
   const router = useRouter();
   const [lines, setLines] = useState<Line[]>(initial);
   const [emotion, setEmotion] = useState<number | null>(initial.filter((l) => l.role === "customer").at(-1)?.emotion ?? null);
+  const [mood, setMood] = useState<number | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -45,8 +46,9 @@ export function LiveTranscript({ sessionId, initial, startedAt }: { sessionId: s
         setLines((prev) => prev.map((x) => (x.seq === m.seq ? m : x)));
       })
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "sessions", filter: `id=eq.${sessionId}` }, (p) => {
-        const s = (p.new ?? {}) as { status?: string; current_emotion?: number | null };
+        const s = (p.new ?? {}) as { status?: string; current_emotion?: number | null; current_mood?: number | null };
         if (typeof s.current_emotion === "number") setEmotion(s.current_emotion);
+        if (typeof s.current_mood === "number") setMood(s.current_mood);
         if (s.status && s.status !== "active") router.refresh();
       })
       .subscribe();
@@ -92,7 +94,7 @@ export function LiveTranscript({ sessionId, initial, startedAt }: { sessionId: s
         <div className="flex items-center gap-2 text-sm font-medium text-brand-600">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-brand-500" /> 진행 중{mins != null && ` · ${mins}분 경과`}
         </div>
-        <EmotionMeter level={emotion} />
+        <EmotionMeter level={emotion} score={mood} />
         <p className="text-xs text-slate-500">대화가 끝나면 이 화면에 리포트가 자동으로 표시됩니다.</p>
       </Card>
     </div>

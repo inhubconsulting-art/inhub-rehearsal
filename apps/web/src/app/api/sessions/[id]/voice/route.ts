@@ -9,7 +9,7 @@
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, buildEmotionDirective } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective, sessionMood } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
@@ -37,7 +37,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     // 쉬운 설명: 통화를 시작(또는 재연결)할 때의 고객 감정을 지시문 끝에 붙입니다. 통화 중 감정이 바뀌면 worker 가 따로 알려 줍니다.
     let instructions =
       buildCustomerInstructions(content, "voice") +
-      `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion)}`;
+      `\n\n${buildEmotionDirective(sessionMood(session, content.persona.initialEmotion))}`;
 
     // 재접속: 이전 통화를 정리하고 지금까지의 대화를 이어서 진행
     // 쉬운 설명: 다시 연결하는 경우: 이전 통화를 끊고, 지금까지의 대화를 AI 고객에게 알려 이어서 말하게 합니다.

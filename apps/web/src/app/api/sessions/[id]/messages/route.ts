@@ -10,7 +10,7 @@
  * =====================
  */
 import { z } from "zod";
-import { buildCustomerInstructions, buildTurnDirectives, decideTurnOutcome, type TranscriptLine } from "@inhub/shared";
+import { buildCustomerInstructions, buildTurnDirectives, decideTurnOutcome, sessionMood, type TranscriptLine } from "@inhub/shared";
 import { adminClient } from "@/lib/supabase/admin";
 import { apiError, audit, HttpError, requireApiUser } from "@/lib/auth";
 import {
@@ -22,7 +22,7 @@ import {
   getMessages,
   getOwnSession,
   loadScenarioContent,
-  setCustomerEmotion,
+  setCustomerMood,
 } from "@/lib/domain";
 import { classifyCustomerState, openai, reasoningOpt } from "@/lib/openai";
 import { serverEnv } from "@/lib/env";
@@ -35,7 +35,7 @@ const Body = z.object({ content: z.string().trim().min(1).max(2000) });
  * 텍스트 대화 한 턴. 응답은 NDJSON 스트림:
  *  {"t":"delta","v":"..."}  고객 답변 조각
  *  {"t":"done","seq":n}     고객 발화 저장 완료
- *  {"t":"state","emotion":n,"ended":bool,"endReason":string|null,"handoffPending":bool}
+ *  {"t":"state","emotion":n(0~4),"mood":n(0~100),"ended":bool,"endReason":string|null,"handoffPending":bool}
  *  {"t":"error","message":"..."}
  */
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -75,13 +75,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       content: m.content,
     }));
     const learnerTurns = history.filter((m) => m.role === "learner").length;
+    // 쉬운 설명: 지금 고객 감정 점수(0~100). 점수 칸이 비어 있으면 단계 값·시작 감정에서 환산합니다.
+    const prevMood = sessionMood(session, content.persona.initialEmotion);
     // 쉬운 설명: 지시문 끝에 '지금 고객 감정'(감정 점수별 말투·행동)을 붙이고,
     //   고객 용건이 이미 다 처리됐으면(마무리 신호 중) '이제 끝내세요'도 붙입니다.
     //   매우 화난 고객이 끊을 수 있는 턴이면 '이번이 마지막'이라는 안내도 함께 붙습니다.
     const instructions =
       buildCustomerInstructions(content, "text") +
       buildTurnDirectives({
-        emotion: session.current_emotion ?? content.persona.initialEmotion,
+        mood: prevMood,
         wrapUp: !!session.resolved_at,
         learnerTurns,
       });
@@ -123,13 +125,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             role: m.role,
             content: m.content,
           }));
-          // 쉬운 설명: 4단계: 고객 감정과 '대화를 끝내려 하는지'를 판단해 기록합니다.
-          const { state, usage: cUsage } = await classifyCustomerState(
-            content,
-            lines,
-            session.current_emotion ?? content.persona.initialEmotion,
-          );
-          await setCustomerEmotion(session.id, state.emotion);
+          // 쉬운 설명: 4단계: 이번 상담원 말에서 일어난 사건으로 고객 감정 점수를 계산하고, '대화를 끝내려 하는지'를 판단해 기록합니다.
+          const { state, usage: cUsage } = await classifyCustomerState(content, lines, prevMood);
+          await setCustomerMood(session.id, state.mood, state.emotion);
           await addUsage(session.id, {
             text_input_tokens: (usage.text_input_tokens ?? 0) + (cUsage.text_input_tokens ?? 0),
             text_output_tokens: (usage.text_output_tokens ?? 0) + (cUsage.text_output_tokens ?? 0),
@@ -159,6 +157,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           send({
             t: "state",
             emotion: state.emotion,
+            mood: state.mood,
             ended: Boolean(outcome.endReason),
             endReason: outcome.endReason,
             handoffPending: outcome.handoffPending || session.handoff?.status === "pending",

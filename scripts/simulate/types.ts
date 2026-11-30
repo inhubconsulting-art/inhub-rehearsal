@@ -57,6 +57,12 @@ export interface TurnRecord {
   rawEmotion: number | null;
   emotion: number;
   emotionDelta: number;
+  /** 감정 점수 0~100 (판단 전 / 판단 후 / 변화) */
+  prevMood: number;
+  mood: number;
+  moodDelta: number;
+  /** 이번 턴에 판단 AI가 고른 사건과 반영된 점수 */
+  events: { id: string; points: number }[];
   state: CustomerState | null;
   classifierFailed: boolean;
   /** 이 턴에 고객 지시문 끝에 '마무리' 지시가 붙어 있었는지 */
@@ -140,6 +146,8 @@ export interface SessionRecord {
   peakEmotion: number;
   finalEmotion: number;
   emotionPath: number[];
+  /** 감정 점수 흐름 0~100 */
+  moodPath: number[];
   resolvedAtTurn: number | null;
   handoff: { status: "pending" | "done"; target?: string; memo?: string; pendingAtTurn?: number } | null;
   messages: SessionMessage[];

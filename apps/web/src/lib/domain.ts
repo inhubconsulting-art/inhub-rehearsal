@@ -91,6 +91,13 @@ export async function setCustomerEmotion(sessionId: string, emotion: number) {
   if (error) throw error;
 }
 
+/** 고객 감정 점수(0~100)와 단계(0~4)를 함께 저장. 점수용 SQL(20261130000000)을 아직 실행하지 않았으면 단계만 저장 */
+// 쉬운 설명: DB에 새 함수가 없으면(마이그레이션 전) 예전 방식으로 단계만 저장해서 서비스가 멈추지 않게 합니다.
+export async function setCustomerMood(sessionId: string, mood: number, emotion: number) {
+  const { error } = await adminClient().rpc("set_customer_mood", { p_session_id: sessionId, p_mood: mood, p_emotion: emotion });
+  if (error) await setCustomerEmotion(sessionId, emotion);
+}
+
 /** 대화 시간 제한: 차수 설정이 있으면 우선 */
 export function effectiveTimeLimit(cohort: CohortRow, content: ScenarioContent) {
   return cohort.time_limit_sec ?? content.timeLimitSec;

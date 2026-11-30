@@ -15,6 +15,10 @@
 import WebSocket from "ws";
 import {
   buildEmotionDirective,
+  LAST_CHANCE_MOOD,
+  moodToStage,
+  RAGE_QUIT_MIN_LEARNER_TURNS,
+  sessionMood,
   decideTurnOutcome,
   EVENT_TYPES,
   WRAP_UP_DIRECTIVE,
@@ -48,7 +52,8 @@ class SidebandSession {
   private writeChain: Promise<unknown> = Promise.resolve();
   private pendingUserItems = new Set<string>();
   private learnerTurns = 0;
-  private emotion: number;
+  /** 지금 고객 감정 점수 0~100 */
+  private mood: number;
   private timeLimitTimer: NodeJS.Timeout | null = null;
   private endTimer: NodeJS.Timeout | null = null;
   /** 수강생이 말한 구간 (오디오 시작 기준 밀리초) */
@@ -69,7 +74,7 @@ class SidebandSession {
     readonly timeLimitSec: number,
     initialLearnerTurns: number,
   ) {
-    this.emotion = session.current_emotion ?? content.persona.initialEmotion;
+    this.mood = sessionMood(session, content.persona.initialEmotion);
     this.learnerTurns = initialLearnerTurns;
     this.resolvedAt = session.resolved_at ?? null;
     this.handoffStatus = session.handoff?.status ?? null;
@@ -229,11 +234,22 @@ class SidebandSession {
     await this.enqueue(async () => {
       await appendMessage(this.session.id, "customer", text);
       const lines = (await getMessages(this.session.id)).map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
-      const { state, usage } = await classifyCustomerState(this.content, lines, this.emotion);
+      const { state, usage } = await classifyCustomerState(this.content, lines, this.mood);
       // 쉬운 설명: 감정 단계가 바뀌었으면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동)을 알려 줍니다.
-      if (state.emotion !== this.emotion) this.sendSystem(buildEmotionDirective(state.emotion));
-      this.emotion = state.emotion;
-      await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
+      //   (단계가 바뀌었거나, 끊기 직전 점수(90)를 처음 넘었을 때)
+      const crossedLastChance = state.mood >= LAST_CHANCE_MOOD && this.mood < LAST_CHANCE_MOOD;
+      if (moodToStage(state.mood) !== moodToStage(this.mood) || crossedLastChance) {
+        this.sendSystem(
+          buildEmotionDirective(state.mood, {
+            lastChance: state.mood >= LAST_CHANCE_MOOD && this.learnerTurns >= RAGE_QUIT_MIN_LEARNER_TURNS,
+            tooEarlyToLeave: this.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS,
+          }),
+        );
+      }
+      this.mood = state.mood;
+      // 쉬운 설명: 점수(0~100)와 단계(0~4)를 함께 저장. 점수용 SQL을 실행하기 전이면 단계만 저장합니다.
+      const saved = await db.rpc("set_customer_mood", { p_session_id: this.session.id, p_mood: state.mood, p_emotion: state.emotion });
+      if (saved.error) await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
       await addUsage(this.session.id, usage);
 
       // 쉬운 설명: 종료 규칙(flow.ts)으로 끝낼지·마무리 신호를 줄지·연결 대기로 둘지 정합니다.

@@ -2,18 +2,20 @@
  * ===== 쉬운 설명 =====
  * 무엇: AI에게 주는 지시문(프롬프트) 네 가지를 만듭니다: ① AI 고객 역할 ② 고객 감정 판단 ③ 대화 평가 ④ 반 전체 요약.
  * 언제: 대화를 시작할 때(①), 고객이 말할 때마다(②), 대화가 끝난 뒤(③), 강사가 요약을 요청할 때(④).
- *     ①에는 매 턴 '지금 감정' 지침(buildEmotionDirective)이 덧붙어, 감정 점수에 따라 고객의 말투와 행동이 달라집니다.
+ *     ①에는 매 턴 '지금 감정' 지침(buildEmotionDirective)이 덧붙어, 감정 점수(0~100)에 따라 고객의 말투와 행동이 달라집니다.
+ *     ②는 감정 점수를 직접 매기지 않고 '사건'만 고릅니다. 점수 계산은 mood.ts 의 가중치 표가 합니다.
  * 리뷰 포인트: 가장 중요한 리뷰 대상입니다. 지시문 문장을 읽고 '이렇게 행동하는 고객/코치가 맞는가'를 판단하세요. 문장만 고쳐도 AI
  *         행동이 바뀝니다. 고칠 때는 맨 위 PROMPT_VERSION 날짜도 올려 주세요.
  * =====================
  */
 import { COMPETENCY_LABELS, type ScenarioContent } from "./scenario";
-import { clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
+import { EMOTION_LABELS } from "./emotion";
+import { clampMood, moodToStage, MOOD_EVENTS } from "./mood";
 import { RAGE_QUIT_MIN_LEARNER_TURNS } from "./flow";
 
 /** 프롬프트 구조가 바뀌면 올린다. 평가 결과와 함께 저장되어 비교·회귀 테스트에 쓰인다. */
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
-export const PROMPT_VERSION = "2026-11-27.3";
+export const PROMPT_VERSION = "2026-11-30.1";
 
 export interface TranscriptLine {
   seq: number;
@@ -171,18 +173,22 @@ const EMOTION_BEHAVIOR: Record<number, string> = {
   진심 어린 사과와 구체적인 해결책이 함께 나오기 전에는 누그러지지 않으며, 그런 말이 나오지 않으면 곧 대화를 끝냅니다.`,
 };
 
-export function buildEmotionDirective(level: number, opts?: { lastChance?: boolean; tooEarlyToLeave?: boolean }): string {
-  const lv = clampEmotion(level);
-  return `# 지금 당신의 감정: ${EMOTION_LABELS[lv]} (0~4 중 ${lv})
+// 쉬운 설명: mood 는 감정 점수(0~100). 점수 구간으로 단계(0~4)를 골라 그 단계의 말투·행동표를 붙입니다.
+export function buildEmotionDirective(mood: number, opts?: { lastChance?: boolean; tooEarlyToLeave?: boolean }): string {
+  const score = clampMood(mood);
+  const lv = moodToStage(score);
+  return `# 지금 당신의 감정: ${EMOTION_LABELS[lv]} (100점 중 ${score}점, 높을수록 화가 많이 남)
 - 가장 먼저: 상담원의 이번 말에 반말(존댓말 사이에 섞인 반말 포함)이나 무례가 있으면, 무엇보다 먼저 그 말투부터 짚습니다.
-이 감정에 맞게 말하고 행동하세요. 앞의 성격·말투 설정보다 이 단계의 모습이 우선입니다.
+이 감정에 맞게 말하고 행동하세요. 앞의 성격·말투 설정보다 이 단계의 모습이 우선입니다. 같은 단계 안에서도 점수가 높을수록 더 날카롭게 말합니다.
 ${EMOTION_BEHAVIOR[lv]}${
     opts?.lastChance
-      ? `\n- 당신의 인내심은 바닥났습니다. 상담원의 이번 말이 진심 어린 사과와 구체적인 해결책이 아니라면, 이번 답변에서 화를 내며 대화를 끝내는 말을 하세요(질문이나 요구로 끝내지 않습니다).`
+      ? `
+- 당신의 인내심은 거의 바닥났습니다. 상담원의 이번 말도 사과와 구체적인 해결책이 아니라면, 이번 답변에서 화를 내며 대화를 끝내는 말을 하세요(질문이나 요구로 끝내지 않습니다).`
       : ""
   }${
     opts?.tooEarlyToLeave && lv >= 3
-      ? `\n- 아직 대화 초반입니다. 아무리 화가 나도 이번 답변에서는 대화를 끝내거나 "끊겠다"고 하지 말고, 불만과 요구를 말하며 대화를 이어 갑니다.`
+      ? `
+- 아직 대화 초반입니다. 아무리 화가 나도 이번 답변에서는 대화를 끝내거나 "끊겠다"고 하지 말고, 불만과 요구를 말하며 대화를 이어 갑니다.`
       : ""
   }
 - 어느 단계든 지킬 것:
@@ -191,15 +197,22 @@ ${EMOTION_BEHAVIOR[lv]}${
   · 민원·녹취·책임자 같은 압박은 한 대화에서 두 번까지만 말합니다. 두 번 말했는데 달라진 게 없으면 실제로 끝냅니다.`;
 }
 
+/** 이 점수 이상이고 분노 종료가 가능한 턴이면 고객에게 '이번이 마지막일 수 있다'고 알림 */
+export const LAST_CHANCE_MOOD = 90;
+
 /** 텍스트 모드: 매 턴 지시문 끝에 붙이는 진행 안내 (마무리 신호 + 지금 감정) */
 // 쉬운 설명: 텍스트 대화에서 AI 고객 지시문 뒤에 붙는 부분입니다. 실서비스와 시뮬레이터가 같은 함수를 씁니다.
-//   learnerTurns: 이번 수강생 메시지까지 포함한 수강생 발화 수. '매우 화남'이고 분노 종료 조건(flow.ts)에 걸릴 수 있는 턴이면
+//   learnerTurns: 이번 수강생 메시지까지 포함한 수강생 발화 수. 점수가 90 이상이고 분노 종료(flow.ts)가 가능한 턴이면
 //   고객에게 '이번이 마지막'이라고 알려, 실습이 끝날 때 고객의 마지막 말이 자연스러운 '끊는 말'이 되게 합니다.
-export function buildTurnDirectives(opts: { emotion: number; wrapUp: boolean; learnerTurns: number }): string {
-  //   반대로 아직 4번이 안 됐으면 '아직 끊지 말라'고 알려, 고객이 "끊겠습니다"라고 해 놓고 대화가 계속되는 어색함을 막습니다.
-  const lastChance = opts.emotion >= MAX_EMOTION && opts.learnerTurns >= RAGE_QUIT_MIN_LEARNER_TURNS;
+//   반대로 아직 4번이 안 됐으면 '아직 끊지 말라'고 알려, 고객이 "끊겠습니다"라고 해 놓고 대화가 계속되는 어색함을 막습니다.
+export function buildTurnDirectives(opts: { mood: number; wrapUp: boolean; learnerTurns: number }): string {
+  const lastChance = opts.mood >= LAST_CHANCE_MOOD && opts.learnerTurns >= RAGE_QUIT_MIN_LEARNER_TURNS;
   const tooEarlyToLeave = opts.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS;
-  return `${opts.wrapUp ? `\n\n${WRAP_UP_DIRECTIVE}` : ""}\n\n${buildEmotionDirective(opts.emotion, { lastChance, tooEarlyToLeave })}`;
+  return `${opts.wrapUp ? `
+
+${WRAP_UP_DIRECTIVE}` : ""}
+
+${buildEmotionDirective(opts.mood, { lastChance, tooEarlyToLeave })}`;
 }
 
 export function formatTranscript(lines: TranscriptLine[]): string {
@@ -209,36 +222,43 @@ export function formatTranscript(lines: TranscriptLine[]): string {
 }
 
 /** 매 고객 발화 후 고객 상태 판단 */
-// 쉬운 설명: ② 고객 감정 판단 지시문. 고객이 말할 때마다 감정(0~4), 용건에 답이 다 나왔는지, 대화를 끝내려는지,
-//   상담원이 마무리 인사를 했는지, 연결·이관을 고객이 받아들였는지 판단합니다. 이 판단으로 대화 종료 규칙이 움직입니다.
-export function buildClassifierPrompt(c: ScenarioContent, lines: TranscriptLine[], prevEmotion: number): string {
+// 쉬운 설명: ② 고객 상태 판단 지시문. 고객이 말할 때마다 '이번 상담원 말에서 일어난 사건'(감정 점수용), 용건에 답이 다 나왔는지,
+//   대화를 끝내려는지, 상담원이 마무리 인사를 했는지, 연결·이관을 고객이 받아들였는지 판단합니다.
+//   감정 점수는 AI가 직접 매기지 않습니다. 고른 사건을 mood.ts 의 가중치 표로 코드가 계산합니다.
+export function buildClassifierPrompt(c: ScenarioContent, lines: TranscriptLine[]): string {
+  const events = MOOD_EVENTS.map((e) => `  - ${e.id}: ${e.when}`).join("\n");
   return `CS 롤플레이 대화에서 '고객'의 현재 상태를 판단하세요.
 
 # 상황: ${c.title}
-고객 성격: ${c.persona.personality} / 인내심 5점 중 ${c.persona.patience}점
+고객 성격: ${c.persona.personality}
 고객의 용건(첫 용건): ${c.persona.openingLine}
 고객이 아는 사실·궁금증:
 ${bullets(c.customerKnowledge)}
 고객의 속마음: ${c.persona.hiddenMotive || "(없음)"}
 연결·이관할 수 있는 곳: ${c.briefing.handoffTargets.length ? c.briefing.handoffTargets.join(", ") : "(지정 없음)"}
+이 고객이 화나는 상황 (scenario_escalate):
+${bullets(c.dynamics.escalateWhen)}
+이 고객이 누그러지는 상황 (scenario_calm):
+${bullets(c.dynamics.calmWhen)}
 만족하고 마무리하는 조건:
 ${bullets(c.dynamics.resolveWhen)}
 화가 나서 끊는 조건:
 ${bullets(c.dynamics.hangupWhen)}
 
-# 감정 척도
-${EMOTION_LABELS.map((l, i) => `${i}: ${l}`).join("\n")}
-직전 감정: ${prevEmotion}
-
 # 대화
 ${formatTranscript(lines)}
 
 # 판단
-- emotion: 마지막 고객 발화 시점의 감정 (0~4 정수). 한 턴에 2단계 이상 급변하는 것은 드뭅니다.
-  상담원의 반말·무례·비꼼·핑계·고객 탓은 안내 내용과 관계없이 감정을 1단계 이상 올립니다(심하면 2단계).
-  같은 턴에 좋은 안내가 있어도, 상담원이 반말·무례를 사과하고 고치기 전까지는 감정을 내리지 않습니다.
-  고객의 말투는 직전 감정에 맞춰 연기된 것이므로, 고객 말이 거칠다는 이유만으로 감정을 올리거나 유지하지 않습니다.
-  감정 변화는 이번 상담원 발화가 고객 입장에서 좋았는지(사과+구체적 해결) 나빴는지(무성의, 빈 사과 반복, 진전 없음)로 판단합니다.
+- events: '마지막 상담원 발화'에서 일어난 일을 아래 목록에서 모두 고릅니다. 해당하는 것이 없으면 빈 배열입니다.
+${events}
+  주의:
+  · 마지막 상담원 발화만 봅니다. 그 전에 있었던 일은 다시 고르지 않습니다(반복 여부를 판단할 때만 참고).
+  · 고객 말이 거칠거나 고객이 아직 원하는 답을 다 못 들었다는 이유만으로 화나는 사건을 고르지 않습니다. 상담원이 실제로 한 말과 태도만 봅니다.
+  · 상담원이 정직하게 "확답은 어렵다"고 하면서 예상 기간·대안을 안내했다면 wait_no_answer 가 아니라 honest_estimate 입니다.
+  · 같은 발화에 좋은 일과 나쁜 일이 함께 있으면 둘 다 고릅니다.
+- rudenessUnapologized: 대화 중 상담원의 반말·무례가 있었고, 상담원이 아직 그것을 사과하고 말투를 고치지 않은 상태인가.
+- firstEscalationRequest: 마지막 고객 발화가 책임자·다른 상담원 연결을 요구하는데, 고객이 그런 요구를 이 대화에서 처음 한 것인가.
+  (이미 요구했다가 거절당한 뒤 다시 요구하는 것이면 false)
 - resolved: 고객이 꺼낸 용건·질문마다 상담원의 답이나 처리를 들었는가. 상담원 안내가 정확한지, 빠진 게 있는지는 따지지 않습니다
   (고객은 정답을 모르기 때문입니다). 고객이 직접 요청한 처리(예: 연결해 달라)가 아직 안 됐으면 false.
   상담원이 처리를 마쳤거나 처리 일정과 결과를 알려 줄 방법(문자·알림·회신 시점)을 안내했고 고객이 받아들였다면,
@@ -249,7 +269,7 @@ ${formatTranscript(lines)}
   따로 연락하도록 인계), 마지막 고객 발화가 그것을 받아들였는가. 다음은 이관이 아니므로 false 입니다:
   상담원이 직접 처리하고 결과를 문자·알림·전화로 알려 주겠다는 안내, 처리 일정·접수 확인 안내, 고객이 "처리되면 연락 주세요"라고 하는 말,
   상담원이 "확인해 보겠다"며 잠시 기다려 달라는 말.
-- reason: 한 줄 근거`;
+- reason: 한 줄 근거 (고른 사건이 있으면 왜 골랐는지)`;
 }
 
 /** 대화 평가 프롬프트 */
