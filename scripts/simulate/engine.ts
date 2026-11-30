@@ -1,7 +1,7 @@
 /**
  * ===== 쉬운 설명 =====
  * 무엇: 실습 1회를 처음부터 끝까지 돌리는 엔진. 서비스 코드와 같은 순서·같은 규칙으로 움직입니다.
- *   ① 가상 수강생 발화 → ② AI 고객 답변 (buildCustomerInstructions + 마무리 신호) → ③ 고객 상태 판단 (buildClassifierPrompt)
+ *   ① 가상 수강생 발화 → ② AI 고객 답변 (buildCustomerInstructions + 마무리 신호 + 지금 감정) → ③ 고객 상태 판단 (buildClassifierPrompt)
  *   → ④ 종료 규칙 (decideTurnOutcome) → … → 종료 → ⑤ 평가 (buildEvaluationPrompt + validateEvaluation, 최대 2번)
  *   → ⑥ 대화 분석 (analyzeConversation)
  * 언제: run.ts 가 시나리오 × 케이스마다 한 번씩 부릅니다.
@@ -26,7 +26,7 @@ import {
   gradeFromScore,
   PROMPT_VERSION,
   validateEvaluation,
-  WRAP_UP_DIRECTIVE,
+  buildTurnDirectives,
   type CustomerState,
   type EndReason,
   type EvaluationResult,
@@ -256,8 +256,10 @@ export async function runSession(args: {
 
       const history = [...messages];
       const input = history.map((m) => ({ role: m.role === "learner" ? ("user" as const) : ("assistant" as const), content: m.content }));
-      const instructions = buildCustomerInstructions(content, "text") + (resolvedAtMs != null ? `\n\n${WRAP_UP_DIRECTIVE}` : "");
       const learnerTurns = history.filter((m) => m.role === "learner").length;
+      const instructions =
+        buildCustomerInstructions(content, "text") +
+        buildTurnDirectives({ emotion: currentEmotion ?? content.persona.initialEmotion, wrapUp: resolvedAtMs != null, learnerTurns });
       const learnerTurnsSinceWrapUp =
         resolvedAtMs != null ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > startedAtMs + resolvedAtMs!).length : 0;
       t.learnerTurns = learnerTurns;

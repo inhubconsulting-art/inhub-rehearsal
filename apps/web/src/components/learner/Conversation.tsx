@@ -9,6 +9,8 @@
  *         [연결] 버튼으로도 바로 열 수 있습니다.
  *         남은 1분 경고, 시간 종료 시 자동 종료, 대화가 끝나면 리포트로 이동(PRD L-25, L-30), 음성 실패 시
  *         '텍스트로 전환'(L-23)이 있는지 확인하세요.
+ *         음성은 [녹음 시작]→[중단]/[다시 녹음]→[보내기] 버튼으로 말하고, 서버 판단으로 대화가 끝나면(고객이 끊음 등)
+ *         이유 안내 카드를 3.5초 보여 준 뒤 리포트로 이동합니다.
  * =====================
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -61,6 +63,8 @@ export function Conversation(props: {
   const [now, setNow] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
   const endedRef = useRef(false);
+  // 쉬운 설명: 서버 판단으로 대화가 끝났을 때(고객이 끊음, 용건 해결 등) 이유를 보여 주는 안내. 잠시 뒤 리포트로 이동합니다.
+  const [endNotice, setEndNotice] = useState<string | null>(null);
 
   const addLine = useCallback((l: ChatLine) => {
     setLines((prev) => (prev.some((p) => p.seq === l.seq) ? prev : [...prev, l].sort((a, b) => a.seq - b.seq)));
@@ -72,6 +76,26 @@ export function Conversation(props: {
     router.replace(`/learn/report/${sessionId}`);
   }, [router, sessionId]);
 
+  /** 종료 이유를 안내하고 3.5초 뒤 리포트로 이동 (한 번만) */
+  const noticeShownRef = useRef(false);
+  /** 수강생 쪽에서 종료를 요청하는 중 (종료 버튼·시간 종료) */
+  const selfEndingRef = useRef(false);
+  const showEndNotice = useCallback(
+    (reason: string | null | undefined, lastEmotion: number | null | undefined) => {
+      if (endedRef.current || noticeShownRef.current) return;
+      // 수강생이 직접 끝낸 경우(종료 버튼, 연결·이관)는 안내 없이 바로 리포트로 갑니다.
+      if (selfEndingRef.current || reason === "learner_ended" || reason === "transferred") {
+        goReport();
+        return;
+      }
+      noticeShownRef.current = true;
+      setEnding(true);
+      setEndNotice(endNoticeText(reason, lastEmotion));
+      setTimeout(goReport, 3500);
+    },
+    [goReport],
+  );
+
   // 실시간: 세션 종료 감지 + (음성) 서버가 저장한 발화 수신
   useEffect(() => {
     // 쉬운 설명: 서버에서 대화가 끝났다는 알림이 오면 리포트로 이동하고, 음성 대화의 확정된 발화를 받아 화면에 추가합니다.
@@ -79,10 +103,17 @@ export function Conversation(props: {
     const ch = supabase
       .channel(uniqueTopic(`session:${sessionId}`))
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "sessions", filter: `id=eq.${sessionId}` }, (p) => {
-        const row = p.new as { status: string; current_emotion: number | null; mode: ConversationMode; handoff?: { status?: string } | null };
+        const row = p.new as {
+          status: string;
+          current_emotion: number | null;
+          end_reason?: string | null;
+          mode: ConversationMode;
+          handoff?: { status?: string } | null;
+        };
         if (row.current_emotion != null) setEmotion(row.current_emotion);
         if (row.handoff?.status === "pending") setHandoffPending(true);
-        if (row.status !== "active") goReport();
+        // 쉬운 설명: 수강생이 직접 끝낸 게 아니면(고객이 끊음 등) 이유를 보여 준 뒤 리포트로 이동합니다.
+        if (row.status !== "active") showEndNotice(row.end_reason, row.current_emotion);
       })
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `session_id=eq.${sessionId}` }, (p) => {
         const m = p.new as ChatLine;
@@ -92,7 +123,7 @@ export function Conversation(props: {
     return () => {
       supabase.removeChannel(ch);
     };
-  }, [sessionId, addLine, goReport]);
+  }, [sessionId, addLine, showEndNotice]);
 
   // 타이머
   useEffect(() => {
@@ -105,6 +136,7 @@ export function Conversation(props: {
   const end = useCallback(
     async (reason: "learner_ended" | "time_limit" | "error") => {
       if (ending) return;
+      selfEndingRef.current = true;
       setEnding(true);
       await fetch(`/api/sessions/${sessionId}/end`, {
         method: "POST",
@@ -172,8 +204,8 @@ export function Conversation(props: {
           } else if (msg.t === "state") {
             setEmotion(msg.emotion);
             if (msg.handoffPending) setHandoffPending(true);
-            // 쉬운 설명: 고객이 대화를 끝냈으면 2.5초 뒤(마지막 말을 읽을 시간) 리포트로 이동합니다.
-            if (msg.ended) setTimeout(goReport, 2500);
+            // 쉬운 설명: 대화가 끝났으면 이유를 안내하고, 마지막 말을 읽을 시간을 둔 뒤 리포트로 이동합니다.
+            if (msg.ended) showEndNotice(msg.endReason, msg.emotion);
           } else if (msg.t === "error") {
             setError(msg.message);
           }
@@ -246,7 +278,7 @@ export function Conversation(props: {
             {visibleLines.length === 0 && streaming === null && (
               <p className="mx-auto max-w-md rounded-lg bg-slate-100 px-4 py-3 text-center text-sm text-slate-600">
                 {mode === "voice"
-                  ? "고객과 통화가 연결되면 먼저 인사해 주세요. 예) \"안녕하세요, 상담원 OOO입니다.\""
+                  ? "통화가 연결되면 [● 녹음 시작]을 누르고 먼저 인사한 뒤 [➤ 보내기]를 눌러 주세요. 예) \"안녕하세요, 상담원 OOO입니다.\""
                   : "고객이 채팅에 들어왔습니다. 먼저 인사해 주세요."}
               </p>
             )}
@@ -257,6 +289,19 @@ export function Conversation(props: {
             {mode === "voice" && voice.liveCustomer && <Bubble role="customer" text={voice.liveCustomer} pending />}
             {mode === "voice" && voice.liveLearner && <Bubble role="learner" text={voice.liveLearner} pending />}
             {/* 쉬운 설명: 고객이 연결을 받아들이면 대화 흐름 안에 '연결·이관' 제안 카드를 띄웁니다. */}
+            {/* 쉬운 설명: 대화가 끝난 이유 안내 카드 (고객이 끊음, 용건 해결, 시간 초과 등) */}
+            {endNotice && (
+              <div
+                role="status"
+                className="mx-auto flex max-w-md flex-col items-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-3 text-center text-sm text-slate-800"
+              >
+                <span className="font-medium">{endNotice}</span>
+                <span className="text-xs text-slate-500">잠시 후 리포트로 이동합니다.</span>
+                <Button size="sm" variant="secondary" onClick={goReport}>
+                  바로 리포트 보기
+                </Button>
+              </div>
+            )}
             {handoffPending && !ending && (
               <div className="mx-auto flex max-w-md flex-wrap items-center justify-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
                 <span>💡 고객이 연결을 받아들였어요. 인계 메모를 남기고 연결을 마치세요.</span>
@@ -269,6 +314,7 @@ export function Conversation(props: {
 
           <div className="border-t border-slate-200 bg-white p-4">
             <ErrorText>{error ?? voice.error}</ErrorText>
+            {mode === "voice" && voice.hint && <p className="text-sm text-amber-700">{voice.hint}</p>}
             {mode === "text" ? (
               <form onSubmit={sendText} className="mt-2 flex gap-2">
                 <Textarea
@@ -289,7 +335,7 @@ export function Conversation(props: {
                 </Button>
               </form>
             ) : (
-              <VoiceControls voice={voice} allowText={props.allowText} onSwitchToText={switchToText} />
+              <VoiceControls voice={voice} allowText={props.allowText} onSwitchToText={switchToText} now={now} disabled={ending} />
             )}
             {/* 쉬운 설명: 조작줄. 실제 상담 프로그램처럼 호전환(연결·이관)과 종료를 양 끝에 떨어뜨려 둡니다. */}
             <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3">
@@ -342,38 +388,110 @@ function Bubble({ role, text, pending }: { role: "learner" | "customer"; text: s
   );
 }
 
+/** 서버가 대화를 끝낸 이유를 수강생에게 보여 줄 문구 */
+// 쉬운 설명: 종료 사유별 안내 문구입니다. '고객이 끊음'은 마지막 감정이 '매우 화남'(4)이면 화가 나서 끊은 것으로 안내합니다.
+function endNoticeText(reason: string | null | undefined, lastEmotion: number | null | undefined): string {
+  switch (reason) {
+    case "customer_left":
+      return (lastEmotion ?? 0) >= 4
+        ? "고객의 화가 극에 달해 고객이 대화를 끊었습니다."
+        : "고객이 대화를 끝냈습니다.";
+    case "resolved":
+      return "고객의 용건이 해결되어 대화가 끝났습니다.";
+    case "time_limit":
+      return "제한 시간이 끝나 대화가 종료되었습니다.";
+    case "turn_limit":
+      return "대화 횟수 한도에 도달해 대화가 종료되었습니다.";
+    case "abandoned":
+      return "오랫동안 응답이 없어 대화가 종료되었습니다.";
+    case "error":
+      return "오류로 대화가 종료되었습니다.";
+    default:
+      return "대화가 종료되었습니다.";
+  }
+}
+
 function VoiceControls({
   voice,
   allowText,
   onSwitchToText,
+  now,
+  disabled,
 }: {
   voice: ReturnType<typeof useVoiceCall>;
   allowText: boolean;
   onSwitchToText: () => void;
+  /** 녹음 시간 표시용 현재 시각 (1초마다 갱신) */
+  now: number;
+  disabled: boolean;
 }) {
+  const recording = voice.rec === "recording";
   const label: Record<string, string> = {
     idle: "연결 전",
     connecting: "연결 중…",
-    connected: voice.customerSpeaking ? "고객이 말하는 중" : voice.learnerSpeaking ? "듣고 있어요" : "통화 중",
+    connected: recording
+      ? "녹음 중"
+      : voice.rec === "held"
+        ? "녹음 멈춤 · 아직 보내지 않았어요"
+        : voice.customerSpeaking
+          ? "고객이 말하는 중"
+          : "통화 중 · [녹음 시작]을 눌러 말하세요",
     failed: "연결 실패",
     closed: "통화 종료",
   };
+  // 쉬운 설명: 지금까지 녹음한 길이(초). 녹음 중이면 시작 시각부터 지금까지를 더합니다.
+  const recSec = Math.floor((voice.recordedMs + (recording && voice.recStartedAt ? Math.max(0, now - voice.recStartedAt) : 0)) / 1000);
+  const connected = voice.state === "connected";
   return (
     <div className="mt-2 flex flex-wrap items-center gap-3">
       <div className="flex items-center gap-2">
         <span
           className={`h-3 w-3 rounded-full ${
-            voice.state === "connected" ? (voice.customerSpeaking ? "animate-pulse bg-brand-500" : "bg-emerald-500") : "bg-slate-300"
+            !connected
+              ? "bg-slate-300"
+              : recording
+                ? "animate-pulse bg-rose-500"
+                : voice.customerSpeaking
+                  ? "animate-pulse bg-brand-500"
+                  : "bg-emerald-500"
           }`}
         />
         <span className="text-sm font-medium">{label[voice.state]}</span>
+        {connected && voice.rec !== "off" && <span className="font-mono text-sm tabular-nums text-slate-500">{recSec}초</span>}
       </div>
       {voice.state === "idle" || voice.state === "failed" || voice.state === "closed" ? (
-        <Button onClick={voice.connect}>{voice.state === "idle" ? "통화 연결" : "다시 연결"}</Button>
-      ) : (
-        <Button variant="secondary" onClick={voice.toggleMute} disabled={voice.state !== "connected"}>
-          {voice.muted ? "마이크 켜기" : "마이크 끄기"}
+        <Button onClick={voice.connect} disabled={disabled}>
+          {voice.state === "idle" ? "통화 연결" : "다시 연결"}
         </Button>
+      ) : (
+        // 쉬운 설명: 녹음 조작 버튼. 녹음 전 → [녹음 시작] / 녹음 중 → [중단][다시 녹음][보내기] / 멈춤 → [이어서 녹음][다시 녹음][보내기]
+        <div className="flex flex-wrap items-center gap-2">
+          {voice.rec === "off" && (
+            <Button onClick={() => voice.startRecording(false)} disabled={!connected || disabled}>
+              ● 녹음 시작
+            </Button>
+          )}
+          {recording && (
+            <Button variant="secondary" onClick={voice.stopRecording} disabled={disabled}>
+              ■ 중단
+            </Button>
+          )}
+          {voice.rec === "held" && (
+            <Button variant="secondary" onClick={() => voice.startRecording(true)} disabled={disabled}>
+              ● 이어서 녹음
+            </Button>
+          )}
+          {voice.rec !== "off" && (
+            <>
+              <Button variant="ghost" onClick={voice.reRecord} disabled={disabled} title="지금까지 녹음한 말을 버리고 처음부터 다시 녹음합니다">
+                ↻ 다시 녹음
+              </Button>
+              <Button onClick={voice.sendRecording} disabled={disabled}>
+                ➤ 보내기
+              </Button>
+            </>
+          )}
+        </div>
       )}
       {allowText && (voice.state === "failed" || voice.error) && (
         <Button variant="ghost" onClick={onSwitchToText}>

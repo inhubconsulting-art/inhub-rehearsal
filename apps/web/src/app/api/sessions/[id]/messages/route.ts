@@ -6,10 +6,11 @@
  * 리뷰 포인트: 흐름을 위에서 아래로 따라 읽어 보세요. 종료 규칙은 packages/shared/src/flow.ts 한 곳에 있습니다
  *         (고객 마무리 인사, 상담원 마무리 인사, 용건 해결 후 마무리 신호·자동 종료, 연결 대기, 턴 수 초과).
  *         마무리 신호가 시작된 뒤에는 AI 고객 지시문 끝에 '이제 인사하고 끝내세요'를 붙입니다.
+ *         매 턴 지시문 끝에 '지금 고객 감정'도 붙여, 감정 점수에 따라 AI 고객의 말투와 행동이 달라지게 합니다.
  * =====================
  */
 import { z } from "zod";
-import { buildCustomerInstructions, decideTurnOutcome, WRAP_UP_DIRECTIVE, type TranscriptLine } from "@inhub/shared";
+import { buildCustomerInstructions, buildTurnDirectives, decideTurnOutcome, type TranscriptLine } from "@inhub/shared";
 import { adminClient } from "@/lib/supabase/admin";
 import { apiError, audit, HttpError, requireApiUser } from "@/lib/auth";
 import {
@@ -73,9 +74,17 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       role: m.role === "learner" ? ("user" as const) : ("assistant" as const),
       content: m.content,
     }));
-    // 쉬운 설명: 고객 용건이 이미 다 처리됐으면(마무리 신호 중) 지시문 끝에 '인사하고 끝내세요'를 붙입니다.
-    const instructions = buildCustomerInstructions(content, "text") + (session.resolved_at ? `\n\n${WRAP_UP_DIRECTIVE}` : "");
     const learnerTurns = history.filter((m) => m.role === "learner").length;
+    // 쉬운 설명: 지시문 끝에 '지금 고객 감정'(감정 점수별 말투·행동)을 붙이고,
+    //   고객 용건이 이미 다 처리됐으면(마무리 신호 중) '이제 끝내세요'도 붙입니다.
+    //   매우 화난 고객이 끊을 수 있는 턴이면 '이번이 마지막'이라는 안내도 함께 붙습니다.
+    const instructions =
+      buildCustomerInstructions(content, "text") +
+      buildTurnDirectives({
+        emotion: session.current_emotion ?? content.persona.initialEmotion,
+        wrapUp: !!session.resolved_at,
+        learnerTurns,
+      });
     const learnerTurnsSinceWrapUp = session.resolved_at
       ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
       : 0;

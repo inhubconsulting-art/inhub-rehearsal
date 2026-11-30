@@ -7,12 +7,14 @@
  *     (녹음은 저장하지 않음 → 말한 시간·말 속도·끼어들기 분석용).
  *     종료 규칙은 텍스트와 같은 packages/shared/src/flow.ts 를 씁니다. 고객 용건이 다 처리되면 통화 중인 AI 고객에게
  *     '이제 인사하고 끝내세요' 메시지를 보내고, 고객이 연결을 받아들이면 수강생 화면에 연결·이관 안내를 띄웁니다.
+ *     고객 감정 단계가 바뀌면 AI 고객에게 '지금 감정'(단계별 말투·행동) 메시지를 보냅니다.
  * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 5초 기다렸다 끊기, 10분간 아무 말 없으면 '중단'으로
  *         정리)이 운영 기준과 맞는지 확인하세요.
  * =====================
  */
 import WebSocket from "ws";
 import {
+  buildEmotionDirective,
   decideTurnOutcome,
   EVENT_TYPES,
   WRAP_UP_DIRECTIVE,
@@ -228,6 +230,8 @@ class SidebandSession {
       await appendMessage(this.session.id, "customer", text);
       const lines = (await getMessages(this.session.id)).map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
       const { state, usage } = await classifyCustomerState(this.content, lines, this.emotion);
+      // 쉬운 설명: 감정 단계가 바뀌었으면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동)을 알려 줍니다.
+      if (state.emotion !== this.emotion) this.sendSystem(buildEmotionDirective(state.emotion));
       this.emotion = state.emotion;
       await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
       await addUsage(this.session.id, usage);
