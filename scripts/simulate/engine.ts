@@ -84,6 +84,7 @@ export async function runSession(args: {
       industry: content.industry,
       type: content.type,
       difficulty: content.difficulty,
+      handoffRequired: /반드시|필수/.test(content.rubric.handoffExpected ?? ""),
       source: scenario.source,
     },
     caseId: sc.id,

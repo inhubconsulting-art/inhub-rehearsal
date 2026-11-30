@@ -41,8 +41,14 @@ export const MOOD_EVENTS = [
 export type MoodEventId = (typeof MOOD_EVENTS)[number]["id"];
 export const MOOD_EVENT_IDS = MOOD_EVENTS.map((e) => e.id) as [MoodEventId, ...MoodEventId[]];
 
-/** 한 턴에 움직일 수 있는 최대 폭 (급변 방지) */
+/** 한 턴에 오를 수 있는 최대 폭 (급변 방지) */
 export const MOOD_MAX_STEP = 30;
+/** 한 턴에 내려갈 수 있는 최대 폭. 화는 빨리 나고 천천히 풀리도록 오르는 쪽보다 작게 둡니다 */
+// 쉬운 설명: 좋은 말을 한 번 들어도 최대 15점까지만 누그러집니다. (2026-11-30 시뮬레이션에서 3턴 만에 70→0점이 되는 문제로 추가)
+export const MOOD_MAX_DOWN_STEP = 15;
+
+/** 이 사건들과 함께 나오면 scenario_calm 은 세지 않음 (같은 좋은 말을 이중으로 세지 않도록) */
+const CALM_OVERLAP = new Set(["empathy", "apology", "solution", "completed"]);
 
 /** 인내심(1~5)에 따라 '화나는 쪽' 점수에 곱하는 값. 인내심이 낮을수록 같은 일에도 더 화남 */
 // 쉬운 설명: 인내심 1인 고객은 화나는 점수 ×1.4, 5인 고객은 ×0.7.
@@ -83,7 +89,8 @@ export interface MoodUpdate {
  * - 같은 사건은 한 번만 셉니다.
  * - 화나는 쪽 점수에는 인내심 배율을 곱합니다.
  * - 반말·무례를 아직 사과하지 않았으면 점수가 내려가지 않습니다.
- * - 한 턴에 ±MOOD_MAX_STEP 까지만 움직입니다.
+ * - 한 턴에 최대 +MOOD_MAX_STEP 만큼 오르고, 최대 -MOOD_MAX_DOWN_STEP 만큼 내려갑니다.
+ * - scenario_calm 은 공감·사과·해결책·처리 완료와 함께 나오면 세지 않습니다(이중 계산 방지).
  */
 export function applyMoodEvents(input: {
   prevMood: number;
@@ -94,12 +101,14 @@ export function applyMoodEvents(input: {
 }): MoodUpdate {
   const mult = PATIENCE_MULTIPLIER[Math.max(1, Math.min(5, Math.round(input.patience)))] ?? 1;
   const seen = new Set<string>();
+  const hasOverlap = input.events.some((id) => CALM_OVERLAP.has(id));
   const breakdown: MoodUpdate["breakdown"] = [];
   let up = 0;
   let down = 0;
   for (const id of input.events) {
     if (seen.has(id)) continue;
     seen.add(id);
+    if (id === "scenario_calm" && hasOverlap) continue;
     const ev = MOOD_EVENTS.find((e) => e.id === id);
     if (!ev) continue;
     const points = ev.weight > 0 ? Math.round(ev.weight * mult) : ev.weight;
@@ -112,7 +121,7 @@ export function applyMoodEvents(input: {
     down = 0;
     for (const b of breakdown) if (b.points < 0) b.points = 0;
   }
-  const raw = Math.max(-MOOD_MAX_STEP, Math.min(MOOD_MAX_STEP, up + down));
+  const raw = Math.max(-MOOD_MAX_DOWN_STEP, Math.min(MOOD_MAX_STEP, up + down));
   const prev = clampMood(input.prevMood);
   const mood = clampMood(prev + raw);
   return { mood, delta: mood - prev, breakdown };

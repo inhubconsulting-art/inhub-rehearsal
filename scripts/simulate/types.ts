@@ -126,7 +126,11 @@ export interface SessionMessage {
 export interface SessionRecord {
   runId: string;
   sessionId: string;
-  scenario: { id: string; version: number; title: string; industry: string; type: string; difficulty: string; source: string };
+  scenario: {
+    id: string; version: number; title: string; industry: string; type: string; difficulty: string; source: string;
+    /** 시나리오 평가 기준상 연결·이관이 정답인가 (rubric.handoffExpected 에 '반드시'·'필수') */
+    handoffRequired?: boolean;
+  };
   caseId: string;
   caseLabel: string;
   repeat: number;

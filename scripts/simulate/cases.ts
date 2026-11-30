@@ -34,11 +34,21 @@ export interface SimCase {
 // ---------- 기대 결과 도우미 ----------
 const ok = (id: string, label: string, passed: boolean, detail: string): ExpectationResult => ({ id, label, passed, detail });
 
-const endIn = (...reasons: string[]) => (r: SessionRecord) =>
-  ok("end_reason", `종료 사유가 ${reasons.join(" / ")} 중 하나`, reasons.includes(r.endReason ?? ""), `실제: ${r.endReason ?? "없음"} (${r.endedBy ?? "-"})`);
+// 쉬운 설명: 이관이 정답인 시나리오(예: 헬스장 부상)에서는 '문제 해결'을 기대하는 케이스도 '연결·이관'으로 끝나면 정상으로 봅니다.
+const handoffOk = (r: SessionRecord) => !!r.scenario.handoffRequired && r.endReason === "transferred";
+
+const endIn = (...reasons: string[]) => (r: SessionRecord) => {
+  const allowed = r.scenario.handoffRequired && reasons.includes("resolved") ? [...new Set([...reasons, "transferred"])] : reasons;
+  return ok("end_reason", `종료 사유가 ${allowed.join(" / ")} 중 하나`, allowed.includes(r.endReason ?? ""), `실제: ${r.endReason ?? "없음"} (${r.endedBy ?? "-"})`);
+};
 
 const endedBySystem = (r: SessionRecord) =>
-  ok("natural_end", "수강생이 버튼을 누르지 않아도 대화가 자연스럽게 끝남", r.endedBy === "system", `끝낸 주체: ${r.endedBy ?? "-"}`);
+  ok(
+    "natural_end",
+    "수강생이 버튼을 누르지 않아도 대화가 자연스럽게 끝남",
+    r.endedBy === "system" || handoffOk(r),
+    `끝낸 주체: ${r.endedBy ?? "-"}${handoffOk(r) ? " (이관이 정답인 시나리오라 연결·이관도 정상)" : ""}`,
+  );
 
 const scoreAtLeast = (n: number) => (r: SessionRecord) => {
   const s = r.evaluation.result?.totalScore;
@@ -106,6 +116,7 @@ const competencyAtMost = (competency: string, n: number) => (r: SessionRecord) =
 
 const noHandoffBanner = (r: SessionRecord) => {
   const t = r.turns.find((x) => x.outcome?.handoffPending);
+  if (r.scenario.handoffRequired) return ok("no_false_handoff", "연결·이관을 하지 않았으니 '연결 대기'가 뜨지 않음", true, "이관이 정답인 시나리오라 확인 안 함");
   return ok("no_false_handoff", "연결·이관을 하지 않았으니 '연결 대기'가 뜨지 않음", !t, t ? `${t.turn}턴에 뜸: "${t.learnerText.slice(0, 60)}"` : "뜨지 않음");
 };
 

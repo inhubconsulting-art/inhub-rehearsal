@@ -5,7 +5,7 @@
  * 언제: AI 고객이 한 번 말하고 상태 판단이 끝난 직후.
  * 리뷰 포인트: 아래 순서가 운영 기준과 맞는지 확인하세요.
  *  1) 고객이 연결·이관을 받아들임 → 끝내지 않고 '연결 대기'로 표시 (수강생이 연결·이관 버튼으로 인계 메모를 남기고 마침)
- *  2) 고객이 마무리 인사를 함 → 종료 (용건에 답을 들었으면 '문제 해결', 아니면 '고객이 대화를 끝냄')
+ *  2) 고객이 마무리 인사를 함 → 종료 (용건에 답을 들었거나 감정 점수가 40 미만이면 '문제 해결', 아니면 '고객이 대화를 끝냄')
  *  2-1) 고객 감정 점수가 100(극한)이고 수강생이 4번 이상 말함 → '고객이 대화를 끝냄'으로 바로 종료
  *       (4번 전에는 100이어도 참음: 첫마디 한 번에 끝나지 않고 만회할 기회를 줌.
  *        용건 해결 없이 화가 나서 끊으려는 2)의 경우도 4번 전에는 끝내지 않음.
@@ -25,6 +25,9 @@ export const WRAP_UP_GRACE_TURNS = 2;
 /** 고객 감정 점수가 100(극한)이 되면 종료하되, 수강생이 최소 이만큼은 말한 뒤부터 적용 (첫마디 한 번에 끝나는 것 방지) */
 // 쉬운 설명: 고객이 극도로 화나면 실습이 끝납니다. 단, 상담원이 4번 말하기 전에는 참습니다(만회할 기회).
 export const RAGE_QUIT_MIN_LEARNER_TURNS = 4;
+
+/** 고객이 끝내는 말을 했을 때 이 점수 미만이면 '문제 해결'로 봄 (판단 AI가 용건 해결을 놓쳐도 기분 좋게 끝난 대화를 '고객이 끊음'으로 기록하지 않도록) */
+export const CALM_END_MOOD = 40;
 
 export interface TurnOutcome {
   endReason: EndReason | null;
@@ -55,7 +58,9 @@ export function decideTurnOutcome(input: {
   // 쉬운 설명: 용건 해결 없이 화가 나서 끊으려 해도, 상담원이 4번 말하기 전이면 끝내지 않고 대화를 이어 갑니다(만회할 기회).
   const tooEarlyToLeave = !state.resolved && input.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS;
   if (state.endConversation && !tooEarlyToLeave) {
-    out.endReason = state.resolved ? "resolved" : "customer_left";
+    // 쉬운 설명: 판단 AI가 '용건 해결'을 놓쳤더라도, 고객 감정이 40점 미만(차분·약간 불만)에서 끝내는 말을 했다면
+    //   화나서 끊은 게 아니라 만족하고 끝낸 것으로 봅니다. (예: "네, 알겠습니다. 감사합니다."가 '고객이 끊음'으로 기록되던 문제)
+    out.endReason = state.resolved || state.mood < CALM_END_MOOD ? "resolved" : "customer_left";
     return out;
   }
   // 쉬운 설명: 감정 점수가 100이고 상담원이 이미 4번 이상 말했으면, 고객이 끊은 것으로 보고 바로 종료합니다.

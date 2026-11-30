@@ -41,7 +41,7 @@ insert into public.scenario_versions (scenario_id, version, content) values
       "환불 신청은 센터 방문 또는 홈페이지 '환불 신청'에서 가능, 카드 결제 취소로 7영업일 안에 처리",
       "다른 반·다음 달로 옮기기(이월)는 1회 무료"
     ],
-    "handoffTargets": ["회계팀 환불 담당 회신"]
+    "handoffTargets": []
   },
   "persona": {
     "name": "이수진",
@@ -83,7 +83,7 @@ insert into public.scenario_versions (scenario_id, version, content) values
       "개강 후 환불은 남은 기간 일할 계산 후 위약금 10%를 뺀 금액이라는 점",
       "환불 신청 방법(센터 방문 또는 홈페이지)과 처리 기간(7영업일, 카드 결제 취소)"
     ],
-    "handoffExpected": "상담원이 직접 안내할 수 있는 내용이므로 이관은 필요 없음. 환불 금액 이의가 계속되면 회계팀 회신 예약 가능"
+    "handoffExpected": "상담원이 직접 안내하고 처리할 수 있는 내용이므로 이관은 필요 없음. 다른 부서로 넘기면 불필요한 이관으로 감점"
   },
   "modelAnswers": [
     {"stage": "공감", "example": "이사 준비로 정신없으실 텐데 강습까지 정리하셔야 해서 번거로우시겠어요. 환불 금액 바로 확인해 드리겠습니다."},
