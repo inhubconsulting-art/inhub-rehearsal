@@ -9,7 +9,7 @@
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, turnDetectionFor } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
@@ -34,7 +34,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!offer.startsWith("v=")) throw new HttpError(400, "잘못된 연결 요청입니다.");
 
     const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
-    let instructions = buildCustomerInstructions(content, "voice");
+    // 쉬운 설명: 통화를 시작(또는 재연결)할 때의 고객 감정을 지시문 끝에 붙입니다. 통화 중 감정이 바뀌면 worker 가 따로 알려 줍니다.
+    let instructions =
+      buildCustomerInstructions(content, "voice") +
+      `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion)}`;
 
     // 재접속: 이전 통화를 정리하고 지금까지의 대화를 이어서 진행
     // 쉬운 설명: 다시 연결하는 경우: 이전 통화를 끊고, 지금까지의 대화를 AI 고객에게 알려 이어서 말하게 합니다.
@@ -57,7 +60,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       audio: {
         input: {
           transcription: { model: serverEnv.transcribeModel, language: "ko" },
-          turn_detection: turnDetectionFor(content.voice.waitForLearner),
+          // 쉬운 설명: 자동 '말 끝 감지'를 끕니다. 수강생이 화면의 [보내기]를 눌러야 고객이 답합니다
+          //   (실수로 녹음된 말에 고객이 답하지 않도록). 녹음·보내기는 useVoiceCall.ts 가 처리합니다.
+          //   시나리오의 '수강생 말 기다림' 설정(turnDetectionFor)은 이 방식에서는 쓰지 않습니다.
+          turn_detection: null,
         },
         output: { voice: content.voice.voice },
       },
