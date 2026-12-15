@@ -153,7 +153,7 @@ PRD와 다르게 구현한 부분:
 1. 음성 사이드밴드: 통화 중 전사문이 순서대로 저장되는지, 고객이 대화를 끝내면 통화가 자동 종료되는지
 2. 동시 40개 음성 세션 + 리포트 생성을 상시 서버 1대가 감당하는지 (`EVAL_CONCURRENCY` 조정)
 3. 음성 모델 비교: `OPENAI_REALTIME_MODEL` 을 `gpt-realtime-2.1` / `gpt-realtime-2.1-mini` 로 바꿔 한국어 품질·비용 비교
-4. 텍스트 대화 첫 응답 속도: 느리면 `OPENAI_CHAT_MODEL` 을 더 빠른 모델로, `OPENAI_REASONING_EFFORT` 를 `minimal` 로
+4. 텍스트 대화 첫 응답 속도: 느리면 `OPENAI_CHAT_MODEL` 을 더 빠른 모델로, `OPENAI_REASONING_EFFORT` 를 `low` 로 (gpt-5.4-mini 는 `minimal` 을 지원하지 않음)
 
 ## 비용 추정
 

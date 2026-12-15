@@ -126,13 +126,13 @@ async function main() {
   }
 
   // ----- 설정 (서비스와 같은 환경변수) -----
-  const chat = process.env.OPENAI_CHAT_MODEL || "gpt-5-mini";
+  const chat = process.env.OPENAI_CHAT_MODEL || "gpt-5.4-mini";
   const cfg: EngineConfig = {
     llm: mock ? mockLlm() : realLlm(apiKey!),
     models: {
       customer: chat,
-      classifier: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5-mini",
-      eval: process.env.OPENAI_EVAL_MODEL || "gpt-5-mini",
+      classifier: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5.4-mini",
+      eval: process.env.OPENAI_EVAL_MODEL || "gpt-5.4-mini",
       learnerSim: process.env.SIM_LEARNER_MODEL || chat,
     },
     serviceReasoning: process.env.OPENAI_REASONING_EFFORT || null,

@@ -20,8 +20,8 @@ export const env = {
   supabaseServiceKey: required("SUPABASE_SERVICE_ROLE_KEY"),
   openaiKey: required("OPENAI_API_KEY"),
   sharedSecret: required("WORKER_SHARED_SECRET"),
-  classifierModel: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5-mini",
-  evalModel: process.env.OPENAI_EVAL_MODEL || "gpt-5-mini",
+  classifierModel: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5.4-mini",
+  evalModel: process.env.OPENAI_EVAL_MODEL || "gpt-5.4-mini",
   reasoningEffort: (process.env.OPENAI_REASONING_EFFORT || undefined) as "minimal" | "low" | "medium" | "high" | undefined,
   evalConcurrency: Math.max(1, Number(process.env.EVAL_CONCURRENCY || 4)),
 };
