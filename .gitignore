@@ -17,3 +17,7 @@ Claude outputs/
 
 # 대화 시뮬레이터 결과 (npm run sim)
 simulations/
+
+# 음성 시험 도구 결과·녹음 파일 (npm run voicebench)
+voice-bench-results/
+scripts/voice-bench/input/

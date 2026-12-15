@@ -17,6 +17,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "db:push": "supabase db push",
     "db:seed": "supabase db reset",
-    "sim": "tsx scripts/simulate/run.ts"
+    "sim": "tsx scripts/simulate/run.ts",
+    "voicebench": "tsx scripts/voice-bench/run.ts"
   }
 }
