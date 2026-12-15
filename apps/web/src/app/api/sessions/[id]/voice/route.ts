@@ -9,7 +9,7 @@
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, buildEmotionDirective } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective, turnDetectionFor } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
@@ -60,10 +60,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       audio: {
         input: {
           transcription: { model: serverEnv.transcribeModel, language: "ko" },
-          // 쉬운 설명: 자동 '말 끝 감지'를 끕니다. 수강생이 화면의 [보내기]를 눌러야 고객이 답합니다
-          //   (실수로 녹음된 말에 고객이 답하지 않도록). 녹음·보내기는 useVoiceCall.ts 가 처리합니다.
-          //   시나리오의 '수강생 말 기다림' 설정(turnDetectionFor)은 이 방식에서는 쓰지 않습니다.
-          turn_detection: null,
+          // 쉬운 설명: 자동 '말 끝 감지'를 켭니다(실시간 대화). 수강생이 말을 멈추면 고객이 알아서 답하고,
+          //   고객이 말하는 도중에 수강생이 말하면 고객이 말을 멈춥니다. 얼마나 기다렸다가 답할지는
+          //   시나리오의 '수강생이 머뭇거릴 때' 설정(voice.waitForLearner)을 따릅니다.
+          turn_detection: turnDetectionFor(content.voice.waitForLearner),
         },
         output: { voice: content.voice.voice },
       },
