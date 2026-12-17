@@ -2,6 +2,7 @@
 # 무엇: 판도라 관리 페이지(노트북용). 브라우저에서
 #       ① 채점 모델·감정 분석 모델·기본 고객사를 고르고 ② 고객사별 few-shot 예시를 보고 고치고
 #       ③ 버튼으로 채점(evaluate.py)을 돌려 리포트를 열 수 있습니다.
+#       ⑤ 연습 상담을 채점해 웹 리포트 화면(DB)에 올립니다. '자동 채점'을 켜 두면 새로 끝난 연습 상담을 알아서 채점합니다.
 # 언제: 판도라 설정을 바꾸거나 채점을 시험할 때. 실행 (저장소 맨 위 폴더에서):
 #       scripts/pandora/.venv/bin/python scripts/pandora/admin.py
 #       → 브라우저에서 http://localhost:8765
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -62,9 +64,12 @@ job_lock = threading.Lock()
 job = {"running": False, "log": [], "report": None, "started": None, "ok": None}
 
 
+NOISE = ("Loading weights", "Warning", "it/s]")
+
+
 def run_job(args: list[str]) -> None:
     proc = subprocess.Popen(
-        [PYTHON, str(EVALUATE), *args],
+        [PYTHON, "-u", str(EVALUATE), *args],
         cwd=str(ev.emo.ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -75,7 +80,7 @@ def run_job(args: list[str]) -> None:
     for line in proc.stdout:
         line = line.rstrip()
         # 모델 불러오기 진행 막대 같은 잡음은 숨김
-        if not line or "Loading weights" in line or "Warning" in line or "it/s]" in line:
+        if not line or any(n in line for n in NOISE):
             continue
         job["log"].append(line)
         m = re.search(r"완료: (.+report\.html)", line)
@@ -86,6 +91,44 @@ def run_job(args: list[str]) -> None:
     if not job["ok"]:
         job["log"].append(f"※ 채점이 실패했습니다 (종료 코드 {proc.returncode}). 위 메시지를 확인하세요.")
     job["running"] = False
+
+
+# ---------- 자동 채점 (evaluate.py --watch 를 켜 두기) ----------
+watcher = {"proc": None, "log": []}
+
+
+def watcher_running() -> bool:
+    p = watcher["proc"]
+    return p is not None and p.poll() is None
+
+
+def _read_watcher(proc: subprocess.Popen) -> None:
+    assert proc.stdout
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line and not any(n in line for n in NOISE):
+            watcher["log"] = (watcher["log"] + [line])[-200:]
+    watcher["log"].append(f"[{datetime.now():%H:%M:%S}] 자동 채점이 멈췄습니다.")
+
+
+def start_watcher() -> None:
+    if watcher_running():
+        return
+    proc = subprocess.Popen(
+        [PYTHON, "-u", str(EVALUATE), "--watch"],
+        cwd=str(ev.emo.ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    watcher.update(proc=proc, log=[f"[{datetime.now():%H:%M:%S}] 자동 채점 켜는 중… (감정 모델을 불러오느라 10~20초 걸려요)"])
+    threading.Thread(target=_read_watcher, args=(proc,), daemon=True).start()
+
+
+def stop_watcher() -> None:
+    if watcher_running():
+        watcher["proc"].terminate()
 
 
 def list_clients() -> list[str]:
@@ -149,8 +192,14 @@ class Handler(BaseHTTPRequestHandler):
                     "clients": list_clients(),
                     "reports": list_reports(),
                     "job": job,
+                    "watcher": {"running": watcher_running(), "log": watcher["log"][-60:]},
                 }
             )
+        if u.path == "/api/sessions":
+            try:
+                return self.send_json({"sessions": ev.list_sessions(12)})
+            except (Exception, SystemExit) as e:
+                return self.send_json({"error": f"상담 목록을 읽지 못했습니다: {e}"}, 500)
         if u.path == "/api/client":
             name = (q.get("name") or [""])[0]
             if not NAME_RE.match(name):
@@ -241,6 +290,25 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=run_job, args=(args,), daemon=True).start()
             return self.send_json({"ok": True})
 
+        if u.path == "/api/run-session":
+            # 쉬운 설명: 상담 하나를 채점해 웹 리포트(DB)에 저장 (개인 연습·미리보기만, evaluate.py 가 다시 확인)
+            sid = str(body.get("id", "")).strip()
+            if not re.match(r"^[0-9a-fA-F\-]{36}$", sid):
+                return self.send_json({"error": "상담 id 형식 오류"}, 400)
+            with job_lock:
+                if job["running"]:
+                    return self.send_json({"error": "이미 채점 중입니다."}, 409)
+                job.update(running=True, log=[f"[{datetime.now():%H:%M:%S}] 상담 채점 → 웹 리포트 저장: {sid}"], report=None, ok=None, started=datetime.now().isoformat())
+                threading.Thread(target=run_job, args=(["--session", sid],), daemon=True).start()
+            return self.send_json({"ok": True})
+
+        if u.path == "/api/watch":
+            if body.get("on"):
+                start_watcher()
+            else:
+                stop_watcher()
+            return self.send_json({"ok": True, "running": watcher_running()})
+
         return self.send_json({"error": "없는 주소"}, 404)
 
 
@@ -277,10 +345,28 @@ details pre { white-space:pre-wrap; font-size:12.5px; background:var(--bg); bord
 .soon { color:var(--muted); font-size:13px; margin-left:12px; }
 .tabs { display:flex; gap:8px; margin-bottom:8px; }
 .tabs button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+table.sess { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+table.sess th, table.sess td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+table.sess th { color:var(--muted); font-weight:500; }
+.tag { display:inline-block; font-size:12px; border-radius:6px; padding:1px 8px; border:1px solid var(--line); }
+.tag.pd { border-color:var(--acc); color:var(--acc); font-weight:600; }
+label.switch { font-size:14px; cursor:pointer; }
 .warn { font-size:13px; border:1px solid #f2a600; background:rgba(242,166,0,.12); border-radius:8px; padding:8px 12px; margin-bottom:8px; }
 </style></head><body>
 <header><h1>판도라 관리</h1><span class="muted">이 노트북에서만 열리는 페이지예요 · 설정은 pandora-local/ 에 저장</span></header>
 <main>
+
+<section>
+  <h2>▶ 연습 상담 → 웹 리포트 <span class="muted">(개인 연습·관리자 미리보기 상담만)</span></h2>
+  <div class="bar" style="justify-content:flex-start;margin-top:0">
+    <label class="switch"><input type="checkbox" id="watchToggle" onchange="toggleWatch()"> <b>자동 채점</b></label>
+    <span class="msg" id="watchMsg"></span>
+  </div>
+  <div class="muted">켜 두면 10초마다 새로 끝난 연습 상담을 찾아 채점하고 웹 리포트 화면에 올려요(상담 1개에 약 20~40초). 이 페이지를 끄면 자동 채점도 꺼져요. 채점 모델·고객사는 아래 ①의 저장된 설정을 써요.</div>
+  <pre class="log" id="watchLog" hidden></pre>
+  <table class="sess"><thead><tr><th>시작</th><th>시나리오</th><th>방식</th><th>상태</th><th>웹 리포트</th><th></th></tr></thead><tbody id="sessRows"><tr><td colspan="6" class="muted">불러오는 중…</td></tr></tbody></table>
+  <div class="bar"><span class="msg" id="sessMsg"></span><button onclick="loadSessions()">목록 새로고침</button></div>
+</section>
 
 <section>
   <h2>① 모델 설정</h2>
@@ -438,20 +524,69 @@ function startPolling() {
   clearInterval(polling);
   polling = setInterval(async () => {
     state = await api('/api/state'); renderJob();
-    if (!state.job.running) { clearInterval(polling); renderReports(); }
+    if (!state.job.running) { clearInterval(polling); renderReports(); loadSessions(); }
   }, 1500);
 }
-load();
+// --- 연습 상담 → 웹 리포트 ---
+const STATUS = { ended: '끝남 · 채점 대기', evaluating: '기존 채점 중', evaluated: '채점 완료', failed: '채점 안 됨' };
+function td(text, cls) { const c = document.createElement('td'); c.textContent = text; if (cls) c.className = cls; return c; }
+async function loadSessions() {
+  try {
+    const r = await api('/api/sessions'); const body = $('sessRows'); body.innerHTML = '';
+    if (!r.sessions.length) body.innerHTML = '<tr><td colspan="6" class="muted">끝난 연습 상담이 없어요</td></tr>';
+    for (const s of r.sessions) {
+      const tr = document.createElement('tr');
+      tr.append(td(s.started), td(s.title), td(s.mode === 'voice' ? '음성' : '텍스트'), td(STATUS[s.status] || s.status));
+      const rep = document.createElement('td');
+      const tag = document.createElement('span');
+      tag.className = 'tag' + (s.pandora ? ' pd' : '');
+      tag.textContent = s.pandora ? '판도라 ' + s.score + '점 ' + s.grade : (s.score != null ? '기존 채점 ' + s.score + '점' : '없음');
+      rep.appendChild(tag); tr.appendChild(rep);
+      const act = document.createElement('td'); const b = document.createElement('button');
+      b.textContent = s.pandora ? '다시 채점' : '판도라 채점'; b.onclick = () => scoreSession(s.id, b);
+      act.appendChild(b); tr.appendChild(act); body.appendChild(tr);
+    }
+    flash('sessMsg', '', true);
+  } catch (e) { flash('sessMsg', e.message, false); }
+}
+async function scoreSession(id, btn) {
+  try { btn.disabled = true; await api('/api/run-session', { id }); startPolling(); flash('sessMsg', '채점 중… 아래 ④의 기록에서 진행 상황을 볼 수 있어요', true); }
+  catch (e) { btn.disabled = false; flash('sessMsg', e.message, false); }
+}
+function renderWatcher() {
+  const w = state.watcher; $('watchToggle').checked = w.running;
+  flash('watchMsg', w.running ? '켜짐 · 새 상담을 기다리는 중' : '꺼짐', w.running);
+  const log = $('watchLog');
+  if (w.log.length) { log.hidden = false; log.textContent = w.log.join('\n'); log.scrollTop = log.scrollHeight; }
+}
+async function toggleWatch() {
+  try { await api('/api/watch', { on: $('watchToggle').checked }); state = await api('/api/state'); renderWatcher(); }
+  catch (e) { flash('watchMsg', e.message, false); }
+}
+let lastLogLen = 0;
+setInterval(async () => {
+  if (!state || !state.watcher.running) return;
+  state = await api('/api/state'); renderWatcher();
+  if (state.watcher.log.length !== lastLogLen) { lastLogLen = state.watcher.log.length; loadSessions(); }
+}, 3000);
+load().then(() => { renderWatcher(); loadSessions(); });
 </script></body></html>"""
 
 
+def _on_term(*_):
+    raise KeyboardInterrupt
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _on_term)  # 종료 신호를 받아도 자동 채점을 정리하고 끝냄
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"판도라 관리 페이지: http://localhost:{PORT}  (끄려면 Ctrl+C)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        stop_watcher()  # 관리 페이지를 끄면 자동 채점도 함께 끔
 
 
 if __name__ == "__main__":

@@ -4,12 +4,16 @@
 #       [평가표(rubric.md) + few-shot 예시(fewshot/common.md) + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
 #       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 8항목 점수 + 잘한 점·개선점 등 + 감정 그래프)를 만듭니다.
 #       few-shot 효과를 보려고 '있음/없음' 두 가지로 채점해 나란히 비교할 수 있습니다.
-# 언제: 판도라 평가 품질을 시험할 때 노트북에서 직접 실행합니다. (앱·서버는 이 파일을 쓰지 않음, DB 에 쓰지 않음)
+# 언제: 판도라 평가 품질을 시험할 때, 그리고 연습 상담을 채점해 웹 리포트에 올릴 때 노트북에서 실행합니다.
 #   사용법 (저장소 맨 위 폴더에서):
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3              # few-shot 있음/없음 비교
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --fewshot on # few-shot 있음만
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --client 안산도시공사  # 고객사별 예시 추가
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --session <상담 id>    # 상담 하나 채점 → 웹 리포트(DB)에 저장
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --watch               # 새로 끝난 연습 상담을 자동 채점 → DB 저장
 # 리뷰 포인트:
+#   - DB 에 쓰는 것은 --session / --watch 뿐이고, 개인 연습·관리자 미리보기 상담만 씁니다(실제 교육 차수는 건드리지 않음).
+#     evaluations 표의 같은 자리(상담당 1개)에 저장하므로 웹 리포트 화면이 판도라 결과로 바뀝니다. prompt_version 이 'pandora-' 로 시작.
 #   - 평가표·few-shot 파일은 pandora-local/ (노트북 전용, GitHub 에 안 올라감)에서 읽습니다.
 #   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
 #   - 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
@@ -23,8 +27,10 @@ import os
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "emotion"))
@@ -454,6 +460,283 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 </body></html>"""
 
 
+# ---------- 웹 리포트 연결 (DB 저장) ----------
+# 쉬운 설명: 웹 리포트 화면이 판도라 결과인지 알아보는 표시. 결과 모양을 바꾸면 숫자를 올립니다.
+PROMPT_VERSION = "pandora-1"
+# 쉬운 설명: 판도라가 DB 에 저장해도 되는 차수 (개인 연습·관리자 미리보기). 실제 교육 차수는 기존 채점 그대로.
+PRACTICE_CLIENTS = ("__practice__", "__preview__")
+
+
+def _db() -> tuple[str, str]:
+    env = emo.load_env()
+    url, key = env.get("NEXT_PUBLIC_SUPABASE_URL"), env.get("SUPABASE_SERVICE_ROLE_KEY")
+    if not url or not key:
+        raise SystemExit(".env 에 NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY 가 필요합니다.")
+    return url, key
+
+
+def db_get(path: str):
+    url, key = _db()
+    return emo.supabase_get(url, key, path)
+
+
+def db_write(method: str, path: str, body: dict, prefer: str = "return=minimal") -> None:
+    url, key = _db()
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/rest/v1/{path}",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        method=method,
+        headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Prefer": prefer},
+    )
+    with urllib.request.urlopen(req, timeout=30):
+        pass
+
+
+def practice_cohort_ids() -> list[str]:
+    rows = db_get(f"cohorts?select=id&client_name=in.({','.join(PRACTICE_CLIENTS)})")
+    return [r["id"] for r in rows]
+
+
+def _one(x):
+    """DB 가 한 개짜리 연결을 목록 또는 값으로 줄 때 하나로 맞춤."""
+    return (x[0] if x else None) if isinstance(x, list) else x
+
+
+def list_sessions(limit: int = 15, since: str | None = None) -> list[dict]:
+    """개인 연습·미리보기의 끝난 상담 목록 (최근 순). 판도라 채점 여부 포함."""
+    ids = practice_cohort_ids()
+    if not ids:
+        return []
+    q = (
+        "sessions?select=id,status,mode,turn_count,started_at,ended_at,scenarios(title),evaluations(prompt_version,total_score,grade)"
+        f"&cohort_id=in.({','.join(ids)})&status=neq.active&order=ended_at.desc.nullslast&limit={limit}"
+    )
+    if since:
+        q += f"&ended_at=gte.{urllib.parse.quote(since)}"
+    out = []
+    for s in db_get(q):
+        e = _one(s.get("evaluations"))
+        started = datetime.fromisoformat(s["started_at"].replace("Z", "+00:00")).astimezone(emo.KST)
+        out.append(
+            {
+                "id": s["id"],
+                "status": s["status"],
+                "mode": s["mode"],
+                "turns": s.get("turn_count"),
+                "title": (s.get("scenarios") or {}).get("title", "시나리오"),
+                "started": f"{started:%m/%d %H:%M}",
+                "ended_at": s.get("ended_at"),
+                "pandora": bool(e and str(e.get("prompt_version", "")).startswith("pandora")),
+                "score": e.get("total_score") if e else None,
+                "grade": e.get("grade") if e else None,
+            }
+        )
+    return out
+
+
+def load_session(session_id: str) -> dict:
+    """상담 하나를 읽음. 개인 연습·미리보기 상담이 아니면 멈춤."""
+    if not re.match(r"^[0-9a-fA-F\-]{36}$", session_id):
+        raise SystemExit("상담 id 형식이 올바르지 않습니다.")
+    rows = db_get(
+        "sessions?select=id,status,cohort_id,started_at,mode,end_reason,scenario_id,scenario_version,scenarios(title)"
+        f"&id=eq.{session_id}"
+    )
+    if not rows:
+        raise SystemExit("상담을 찾지 못했습니다.")
+    s = rows[0]
+    if s["cohort_id"] not in practice_cohort_ids():
+        raise SystemExit("판도라는 개인 연습·관리자 미리보기 상담만 웹 리포트에 저장합니다.")
+    if s["status"] == "active":
+        raise SystemExit("아직 진행 중인 상담입니다.")
+    msgs = db_get(f"messages?select=seq,role,content,emotion&session_id=eq.{session_id}&order=seq.asc")
+    started = datetime.fromisoformat(s["started_at"].replace("Z", "+00:00")).astimezone(emo.KST)
+    return {
+        "id": s["id"],
+        "status": s["status"],
+        "title": f"{(s.get('scenarios') or {}).get('title', '시나리오')} · {started:%Y-%m-%d %H:%M}",
+        "lines": msgs,
+        "scenario_id": s.get("scenario_id"),
+        "scenario_version": s.get("scenario_version"),
+        "end_reason": s.get("end_reason"),
+    }
+
+
+def emotion_for_web(models: emo.Models, er: dict) -> dict:
+    """웹 리포트 화면용 감정 분석 요약: 고객 발화별 감정 온도·대표 감정, 전환점."""
+    keys = emo.main_keys(models)
+    by_key = {m["key"]: m for m in models.loaded}
+    turns = []
+    for t in er["turns"]:
+        temp = sum(emo.temperature(t["whole"][k]) for k in keys) / len(keys)
+        avg = {g: sum(t["whole"][k]["scores"][g] for k in keys) / len(keys) for g in emo.GROUPS}
+        group = max(avg, key=avg.get)
+        turns.append(
+            {
+                "seq": t["seq"],
+                "learnerSeq": t["learner"]["seq"] if t.get("learner") else None,
+                "temp": round(temp, 3),
+                "group": group,
+                "groupLabel": f"{emo.GROUPS[group][0]} {emo.GROUPS[group][1]}",
+                "labels": [
+                    {"model": by_key[k]["short"], "label": x["label"], "p": x["p"]} for k in keys for x in t["whole"][k]["top"][:2]
+                ],
+            }
+        )
+    tps = []
+    for tp in emo.turning_points(models, er["turns"]):
+        t = er["turns"][tp["index"]]
+        tps.append(
+            {
+                "seq": t["seq"],
+                "delta": tp["delta"],
+                "learnerSeq": t["learner"]["seq"] if t.get("learner") else None,
+                "learnerText": t["learner"]["content"] if t.get("learner") else None,
+                "customerText": t["customer"],
+            }
+        )
+    return {"models": [by_key[k]["short"] for k in keys], "threshold": emo.TURN_THRESHOLD, "turns": turns, "turningPoints": tps}
+
+
+def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
+    """판도라 채점 결과 → 웹 evaluations.result 모양.
+    기존 화면(기록·강사 분석)이 깨지지 않게 기존 칸도 채우고, 판도라만의 내용은 'pandora' 칸에 넣습니다."""
+    tps = emotion["turningPoints"]
+    return {
+        "oneLineSummary": ev["oneLineSummary"],
+        "grade": ev["grade"],
+        "totalScore": ev["totalScore"],
+        "competencyScores": [],  # 기존 역량 6개 점수는 판도라에 없음 (평가표 11항목은 pandora.items)
+        "goodPoints": [p for p in ev["goodPoints"] if p["messageSeq"] in learner_seqs],
+        "improvements": [p for p in ev["improvements"] if p["messageSeq"] in learner_seqs],
+        "checklist": ev["checklist"],
+        "emotionTurningPoints": [
+            {"messageSeq": t["seq"], "direction": "up" if t["delta"] > 0 else "down", "note": f"감정 온도 {t['delta']:+.2f}"} for t in tps
+        ],
+        "missedInfo": ev["missedInfo"],
+        "handoffReview": ev["handoffReview"],
+        "recommendation": {"item": ev["recommendation"]["item"], "reason": ev["recommendation"]["reason"]},
+        "pandora": {
+            "version": 1,
+            "items": [
+                {
+                    "item": x["item"],
+                    "max": x["max"],
+                    "levels": dict(ITEMS)[x["item"]],
+                    "score": x.get("score"),
+                    "na": bool(x.get("na")),
+                    "fixed": bool(x.get("fixed")),
+                    "reason": x.get("reason", ""),
+                    "evidenceSeqs": x.get("evidenceSeqs", []),
+                }
+                for x in ev["items"]
+            ],
+            "voiceItems": [{"item": n, "max": m} for n, m in VOICE_ONLY],
+            "textScore": ev["textScore"],
+            "textMax": ev["textMax"],
+            "emotionReview": ev["emotionReview"],
+            "emotion": emotion,
+            "meta": ev["meta"],
+            "warnings": ev["warnings"],
+        },
+    }
+
+
+def save_to_db(session_id: str, result: dict, model: str) -> None:
+    """evaluations 표의 그 상담 자리에 저장(있으면 덮어씀) → 상담 상태를 '평가 완료'로."""
+    db_write(
+        "POST",
+        "evaluations?on_conflict=session_id",
+        {
+            "session_id": session_id,
+            "grade": result["grade"],
+            "total_score": result["totalScore"],
+            "result": result,
+            "model": model,
+            "prompt_version": PROMPT_VERSION,
+        },
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+    db_write("PATCH", f"sessions?id=eq.{session_id}&status=neq.active", {"status": "evaluated"})
+
+
+def resolve_model(arg_model: str | None, settings: dict) -> str:
+    env = emo.load_env()
+    return arg_model or settings["evalModel"] or os.environ.get("PANDORA_EVAL_MODEL") or env.get("PANDORA_EVAL_MODEL") or DEFAULT_MODEL
+
+
+def openai_client():
+    from openai import OpenAI
+
+    key = os.environ.get("OPENAI_API_KEY") or emo.load_env().get("OPENAI_API_KEY")
+    if not key:
+        raise SystemExit(".env 에 OPENAI_API_KEY 가 필요합니다.")
+    return OpenAI(api_key=key)
+
+
+def score_session(models: emo.Models, client, session_id: str, arg_model: str | None = None, save: bool = True) -> dict | None:
+    """상담 하나: 감정 분석 → 채점(few-shot 있음, 설정의 기본 고객사) → DB 저장 → 노트북에도 리포트 파일."""
+    settings = load_settings()
+    model = resolve_model(arg_model, settings)
+    client_name = settings["defaultClient"] or None
+    conv = load_session(session_id)
+    learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
+    if not learner_seqs:
+        # 기존 채점과 같은 규칙: 상담사가 한마디도 안 했으면 평가하지 않음
+        print(f"상담사 발화가 없어 평가하지 않음: {conv['title']}", file=sys.stderr)
+        if save:
+            db_write("PATCH", f"sessions?id=eq.{session_id}&status=in.(ended,evaluating)", {"status": "failed"})
+        return None
+    print(f"감정 분석: {conv['title']}", file=sys.stderr)
+    er = emo.analyze_conversation(models, conv)
+    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, client_name)
+    result = web_result(ev, emotion_for_web(models, er), learner_seqs)
+    if save:
+        save_to_db(session_id, result, model)
+    created = datetime.now(emo.KST)
+    out = LOCAL / "reports" / created.strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {"created": created.isoformat(), "model": model, "conversations": [{"id": conv["id"], "title": conv["title"], "evaluations": {"few-shot 있음": ev}}]}
+    (out / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    row = {"id": conv["id"], "title": conv["title"], "lines": conv["lines"], "emotion": er, "variants": [("few-shot 있음", ev)]}
+    (out / "report.html").write_text(render(models, [row], created, model, client_name if client_fewshot_path(client_name) else None), encoding="utf-8")
+    print(
+        f"  - {conv['title']}: {ev['totalScore']}점 {ev['grade']} ({ev['meta']['seconds']}초)"
+        + (" → 웹 리포트에 저장" if save else " (저장 안 함)"),
+        file=sys.stderr,
+    )
+    print(f"완료: {out / 'report.html'}", flush=True)
+    return result
+
+
+def watch(interval: int = 10) -> None:
+    """새로 끝난 연습·미리보기 상담을 찾아 자동으로 채점·저장. 시작 15분 전 이후에 끝난 상담만 봅니다."""
+    settings = load_settings()
+    models = emo.Models(settings["emotionModels"])
+    client = openai_client()
+    since = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    tries: dict[str, int] = {}
+    print(f"자동 채점 시작: {interval}초마다 새로 끝난 연습 상담을 확인해요. (감정 모델을 바꾸면 자동 채점을 껐다 켜 주세요)", file=sys.stderr)
+    while True:
+        try:
+            todo = [
+                s for s in list_sessions(limit=20, since=since)
+                if not s["pandora"]
+                and (s["status"] in ("ended", "evaluating", "evaluated") or (s["status"] == "failed" and (s["turns"] or 0) > 0))
+                and tries.get(s["id"], 0) < 2
+            ]
+            for s in reversed(todo):  # 먼저 끝난 상담부터
+                tries[s["id"]] = tries.get(s["id"], 0) + 1
+                print(f"[{datetime.now(emo.KST):%H:%M:%S}] 새 상담 발견: {s['title']} ({s['started']})", file=sys.stderr)
+                try:
+                    score_session(models, client, s["id"])
+                except (Exception, SystemExit) as e:  # 한 상담이 실패해도 감시는 계속
+                    print(f"  ※ 채점 실패 ({tries[s['id']]}/2회): {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"※ 상담 목록을 읽지 못함 (잠시 뒤 다시 시도): {e}", file=sys.stderr)
+        time.sleep(interval)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="판도라 채점 시험 도구")
     ap.add_argument("--recent", type=int, help="DB의 최근 텍스트 연습 대화 N개")
@@ -461,22 +744,24 @@ def main() -> None:
     ap.add_argument("--fewshot", choices=["both", "on", "off"], default="both", help="few-shot 예시: 있음/없음 비교(both), 있음만(on), 없음만(off)")
     ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 공통 예시와 함께 넣음). 없으면 설정의 기본 고객사")
     ap.add_argument("--model", help="채점 모델 (없으면 설정 → .env → 기본값)")
+    ap.add_argument("--session", help="상담 id 하나를 채점해 웹 리포트(DB)에 저장 (개인 연습·미리보기만, 설정의 기본 고객사 사용)")
+    ap.add_argument("--no-save", action="store_true", help="--session 과 함께: DB 에 저장하지 않고 노트북 리포트만")
+    ap.add_argument("--watch", action="store_true", help="새로 끝난 연습 상담을 자동으로 채점해 DB 에 저장 (Ctrl+C 로 멈춤)")
     args = ap.parse_args()
     settings = load_settings()
+    if args.watch:
+        return watch()
+    if args.session:
+        score_session(emo.Models(settings["emotionModels"]), openai_client(), args.session.strip(), args.model, save=not args.no_save)
+        return
     if args.client is None:
         args.client = settings["defaultClient"] or None
     if not (args.recent or args.file):
         ap.print_help()
         return
 
-    from openai import OpenAI
-
-    env = emo.load_env()
-    key = os.environ.get("OPENAI_API_KEY") or env.get("OPENAI_API_KEY")
-    if not key:
-        raise SystemExit(".env 에 OPENAI_API_KEY 가 필요합니다.")
-    model = args.model or settings["evalModel"] or os.environ.get("PANDORA_EVAL_MODEL") or env.get("PANDORA_EVAL_MODEL") or DEFAULT_MODEL
-    client = OpenAI(api_key=key)
+    model = resolve_model(args.model, settings)
+    client = openai_client()
 
     convs = emo.load_file(args.file) if args.file else emo.load_recent(args.recent)
     if not convs:

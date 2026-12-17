@@ -29,6 +29,16 @@ export async function evaluateSession(sessionId: string) {
   if (!s) return;
   const session = s as SessionRow;
   if (session.status === "evaluated") return;
+  // 쉬운 설명: 판도라 스위치(PANDORA_PRACTICE=1)가 켜져 있으면 개인 연습·미리보기 상담은 여기서 채점하지 않습니다.
+  //   판도라(노트북)가 채점해 같은 evaluations 자리에 저장하면 리포트 화면이 자동으로 바뀝니다.
+  if (env.pandoraPractice) {
+    const { data: c } = await db.from("cohorts").select("client_name").eq("id", session.cohort_id).maybeSingle();
+    const clientName = (c as { client_name: string } | null)?.client_name;
+    if (clientName === "__practice__" || clientName === "__preview__") {
+      console.log(`[jobs] ${sessionId} 판도라 채점 대상이라 기존 채점을 건너뜀`);
+      return;
+    }
+  }
 
   const messages = await getMessages(sessionId);
   const learnerSeqs = new Set(messages.filter((m) => m.role === "learner").map((m) => m.seq));
