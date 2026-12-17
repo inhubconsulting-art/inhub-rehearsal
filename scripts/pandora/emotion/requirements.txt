@@ -1,7 +1,9 @@
 # ===== 쉬운 설명 =====
 # 무엇: 판도라 감정 분석 시험 도구(analyze.py)에 필요한 파이썬 부품 목록.
 # 언제: 처음 한 번 설치할 때. (scripts/pandora/.venv 가상환경 안에 설치)
-# 리뷰 포인트: 감정 모델을 노트북에서 돌리는 데 필요한 두 가지(torch, transformers)만 있습니다.
+# 리뷰 포인트: 감정 모델용(torch, transformers)과 판도라 채점용(openai) 세 가지만 있습니다.
 # =====================
 torch>=2.2
 transformers>=4.40
+# 판도라 채점(scripts/pandora/evaluate.py)이 OpenAI 를 부를 때 씀
+openai>=1.40

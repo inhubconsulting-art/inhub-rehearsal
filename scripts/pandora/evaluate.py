@@ -1,0 +1,490 @@
+# ===== 쉬운 설명 =====
+# 무엇: 판도라 채점 시험 도구. 페르소나온 상담 대화를 받아
+#       ① 감정 분석(한국어 감정 모델, emotion/analyze.py 재사용) → ② 프롬프트 조립
+#       [평가표(rubric.md) + few-shot 예시(fewshot/common.md) + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
+#       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 8항목 점수 + 잘한 점·개선점 등 + 감정 그래프)를 만듭니다.
+#       few-shot 효과를 보려고 '있음/없음' 두 가지로 채점해 나란히 비교할 수 있습니다.
+# 언제: 판도라 평가 품질을 시험할 때 노트북에서 직접 실행합니다. (앱·서버는 이 파일을 쓰지 않음, DB 에 쓰지 않음)
+#   사용법 (저장소 맨 위 폴더에서):
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3              # few-shot 있음/없음 비교
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --fewshot on # few-shot 있음만
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --client 안산도시공사  # 고객사별 예시 추가
+# 리뷰 포인트:
+#   - 평가표·few-shot 파일은 pandora-local/ (노트북 전용, GitHub 에 안 올라감)에서 읽습니다.
+#   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
+#   - 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
+#   - 대화 내용은 OpenAI 로 보내집니다(기존 앱 평가와 같음). 감정 분석은 노트북 안에서만 합니다.
+# =====================
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "emotion"))
+import analyze as emo  # noqa: E402  (감정 분석 도구를 그대로 다시 씀)
+
+LOCAL = emo.ROOT / "pandora-local"
+RUBRIC_PATH = LOCAL / "rubric.md"
+FEWSHOT_PATH = LOCAL / "fewshot" / "common.md"
+# 쉬운 설명: 고객사별 채점 예시 폴더. --client 안산도시공사 → fewshot/clients/안산도시공사.md 를 공통 예시 뒤에 붙임
+CLIENTS_DIR = LOCAL / "fewshot" / "clients"
+# 쉬운 설명: 채점 모델. .env 의 PANDORA_EVAL_MODEL 로 바꿀 수 있습니다.
+DEFAULT_MODEL = "gpt-5.4-mini"
+
+# 쉬운 설명: 글로 채점하는 평가표 8항목과 각 항목에서 고를 수 있는 점수 단계 (rubric.md 와 같아야 함)
+ITEMS: list[tuple[str, list[int]]] = [
+    ("맞이인사", [5, 3, 1]),
+    ("응대용어", [5, 3, 1]),
+    ("상담태도", [15, 7, 1]),
+    ("경청태도", [10, 5, 1]),
+    ("업무 숙지도", [15, 10, 1]),
+    ("전달 및 설명능력", [10, 5, 1]),
+    ("끝인사", [10, 7, 4, 1]),
+    ("통화 만족도", [10, 7, 3]),
+]
+ITEM_NAMES = [n for n, _ in ITEMS]
+TEXT_MAX = sum(levels[0] for _, levels in ITEMS)  # 80
+# 쉬운 설명: 대화 글로 판단할 수 없는 음성 전용 항목 (리포트에 '음성 분석 필요'로만 표시)
+VOICE_ONLY = [("수신신속성", 5), ("인사명료성", 5), ("음성표현", 10)]
+
+
+# ---------- 재료 읽기 ----------
+def read_local(path: Path) -> str:
+    if not path.exists():
+        raise SystemExit(f"{path} 파일이 없습니다.")
+    # 맨 위 <!-- 쉬운 설명 --> 주석은 AI에게 보내지 않음
+    return re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S).strip()
+
+
+def load_scenario(conv: dict) -> dict | None:
+    """대화의 시나리오 버전 내용을 앱 DB에서 읽기만 합니다 (정답 정보·필수 절차용)."""
+    if not conv.get("scenario_id"):
+        return None
+    env = emo.load_env()
+    rows = emo.supabase_get(
+        env["NEXT_PUBLIC_SUPABASE_URL"],
+        env["SUPABASE_SERVICE_ROLE_KEY"],
+        f"scenario_versions?select=content&scenario_id=eq.{conv['scenario_id']}&version=eq.{conv['scenario_version']}",
+    )
+    return rows[0]["content"] if rows else None
+
+
+def bullets(xs) -> str:
+    xs = [x for x in (xs or []) if str(x).strip()]
+    return "\n".join(f"- {x}" for x in xs) if xs else "- (없음)"
+
+
+def scenario_block(sc: dict | None, end_reason: str | None) -> str:
+    if not sc:
+        return "# 시나리오 정보\n(시나리오 정보를 찾지 못했습니다. 대화 내용만으로 판단하세요.)"
+    b, r = sc.get("briefing", {}), sc.get("rubric", {})
+    steps = "\n".join(f"- {s['id']}: {s['label']}" for s in r.get("requiredSteps", [])) or "- (없음)"
+    return f"""# 시나리오 정보 (채점 기준이 되는 정답)
+상황: {sc.get('title', '')}
+{b.get('summary', '')}
+상담사의 응대 목표: {b.get('learnerGoal', '')}
+상담사가 알고 있는 사실 (정답 기준, 업무 숙지도 판단에 씀):
+{bullets(b.get('facts'))}
+지켜야 할 정책:
+{bullets(b.get('policies'))}
+고객이 묻지 않아도 반드시 안내해야 할 내용 (missedInfo 판단 기준):
+{bullets(r.get('mustInform'))}
+연결·이관할 수 있는 곳: {', '.join(b.get('handoffTargets') or []) or '(지정 없음)'}
+이관 기준: {r.get('handoffExpected') or '(지정 없음: 상담사가 답할 수 없는 전문 판단·권한 밖 요청이면 이관 필요)'}
+고객의 숨은 동기 (상담사 비공개): {sc.get('persona', {}).get('hiddenMotive') or '(없음)'}
+대화 종료 방식: {end_reason or '(알 수 없음)'}
+
+# 시나리오 필수 절차 (checklist 에 모두 포함)
+{steps}"""
+
+
+def transcript_block(lines: list[dict]) -> str:
+    who = {"learner": "상담사", "customer": "고객"}
+    return "# 대화 (대괄호 숫자 = 발화 번호 seq)\n" + "\n".join(
+        f"[{l['seq']}] {who.get(l['role'], l['role'])}: {l['content']}" for l in lines
+    )
+
+
+def emotion_block(models: emo.Models, er: dict) -> str:
+    """감정 분석 결과를 AI가 읽기 쉬운 글로 요약."""
+    keys = emo.main_keys(models)
+    by_key = {m["key"]: m for m in models.loaded}
+    rows = []
+    for t in er["turns"]:
+        temp = sum(emo.temperature(t["whole"][k]) for k in keys) / len(keys)
+        labels = " / ".join(
+            f'{by_key[k]["short"]}: ' + ", ".join(f'{x["label"]} {x["p"]:.0%}' for x in t["whole"][k]["top"][:2]) for k in keys
+        )
+        rows.append(f"[{t['seq']}] 고객 감정 → {labels} · 감정 온도 {temp:+.2f}")
+    tps = emo.turning_points(models, er["turns"])
+    tp_rows = []
+    for tp in tps:
+        t = er["turns"][tp["index"]]
+        prev = f"상담사 [{t['learner']['seq']}] 발화 뒤 " if t.get("learner") else ""
+        tp_rows.append(f"- {prev}고객 [{t['seq']}] 감정이 {'나빠짐 ▲' if tp['delta'] > 0 else '누그러짐 ▼'} ({tp['delta']:+.2f})")
+    return f"""# 고객 감정 분석 결과 (한국어 감정 분류 모델이 고객 발화마다 측정)
+읽는 법: 감정 온도 = 불만·분노 정도 − 긍정·안심 정도 (+1 화남 ~ 0 평범 ~ −1 누그러짐).
+주의: 이 모델은 감정의 '종류'는 잘 잡지만 '세기'는 잘 못 잽니다. 이미 화난 고객이 더 화난 경우는 온도가 더 오르지 않을 수 있습니다.
+감정 분석은 참고 증거입니다. 점수는 반드시 대화를 직접 읽고 평가표 기준으로 매기세요. 특히 '통화 만족도'와 '감정이 바뀐 계기' 판단에 활용하세요.
+{chr(10).join(rows)}
+감정이 크게 바뀐 지점:
+{chr(10).join(tp_rows) if tp_rows else '- (없음)'}"""
+
+
+INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 평가표로 상담을 채점하는 평가자입니다.
+아래 평가표로 '상담사'의 응대를 채점하고 코칭 리포트를 씁니다. 목적은 코칭입니다. 구체적이고 따뜻하되 문제는 분명히 짚습니다.
+
+# 채점 규칙
+- itemScores: 평가표의 '글로 채점하는 8항목'을 모두, 평가표 순서대로 채점합니다. 음성 전용 항목은 채점하지 않습니다.
+- 각 항목 score 는 평가표의 점수 단계 중 하나만 씁니다(예: 맞이인사는 5, 3, 1 중 하나). 단계 사이 점수는 쓰지 않습니다.
+- applicable: 보통 true 입니다. '끝인사'만, 상담사가 마무리 인사를 할 기회 없이 대화가 끝난 경우 false 로 두고 score 는 0 으로 씁니다(평가표 7번 참고).
+- reason: 평가표의 어느 단계 기준에 해당하는지와 그 근거를 한두 문장으로 씁니다. 근거가 된 상담사 발화 번호를 evidenceSeqs 에 넣습니다.
+- 채점 예시(few-shot)가 주어지면 그 예시의 점수 감각에 맞춰 채점합니다. 예시 문장과 똑같지 않아도 비슷한 수준이면 같은 단계를 줍니다.
+- goodPoints 2~3개, improvements 2~3개: 반드시 '상담사' 발화의 seq 와 그 발화 원문 일부(quote)를 인용합니다. 고객 발화는 인용하지 않습니다.
+- improvements.betterExample: 매뉴얼 화법(청유형·긍정화법·쿠션화법)으로 그 상황에서 그대로 따라 말할 수 있는 문장.
+- checklist: 시나리오 필수 절차마다 수행 여부와 근거 발화 seq (없으면 null). 필수 절차가 없으면 빈 배열.
+- missedInfo: '반드시 안내해야 할 내용'과 '상담사가 알고 있는 사실·정책'에 비춰 빠뜨렸거나(missing) 틀리게(wrong) 안내한 내용.
+  고객이 되묻지 않았다고 누락이 면제되지 않습니다(고객은 정답을 모름). 각 항목에 고객에게 생길 문제(impact)와 그대로 말할 안내 문장(howToSay). 없으면 빈 배열.
+- handoffReview: 연결·이관(또는 회신 약속)이 필요했는지(needed), 실제로 했는지(done), comment 에 한두 문장(필요 없었고 안 했으면 빈 문자열).
+- emotionReview: 감정 분석 결과와 대화를 함께 보고, 상담사의 어떤 말이 고객 감정을 누그러뜨리거나 악화시켰는지 두세 문장.
+  감정 분석이 놓친 장면(이미 화난 고객이 더 화난 경우 등)이 대화에 보이면 그것도 짚습니다.
+- recommendation: 가장 보완이 필요한 평가표 항목 하나와 이유.
+- oneLineSummary: 한 문장 총평.
+- 모든 서술은 한국어로 씁니다. 대화가 짧아도 있는 발화 안에서 평가합니다."""
+
+
+def output_schema() -> dict:
+    def obj(props: dict) -> dict:
+        return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
+
+    s, i, b = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+    return obj(
+        {
+            "itemScores": {
+                "type": "array",
+                "items": obj(
+                    {"item": {"type": "string", "enum": ITEM_NAMES}, "applicable": b, "score": i, "reason": s, "evidenceSeqs": {"type": "array", "items": i}}
+                ),
+            },
+            "oneLineSummary": s,
+            "goodPoints": {"type": "array", "items": obj({"messageSeq": i, "quote": s, "reason": s})},
+            "improvements": {"type": "array", "items": obj({"messageSeq": i, "quote": s, "problem": s, "betterExample": s})},
+            "checklist": {"type": "array", "items": obj({"stepId": s, "label": s, "done": b, "evidenceSeq": {"type": ["integer", "null"]}})},
+            "missedInfo": {
+                "type": "array",
+                "items": obj({"item": s, "kind": {"type": "string", "enum": ["missing", "wrong"]}, "impact": s, "howToSay": s}),
+            },
+            "handoffReview": obj({"needed": b, "done": b, "comment": s}),
+            "emotionReview": s,
+            "recommendation": obj({"item": {"type": "string", "enum": ITEM_NAMES}, "reason": s}),
+        }
+    )
+
+
+# ---------- 채점 ----------
+def grade_from_score(score: int) -> str:
+    # 기존 앱과 같은 등급 기준 (packages/shared/src/evaluation.ts gradeFromScore)
+    return "S" if score >= 90 else "A" if score >= 80 else "B" if score >= 70 else "C" if score >= 60 else "D"
+
+
+def postprocess(raw: dict, learner_seqs: set[int]) -> dict:
+    """점수 단계 검사·환산, 인용 발화 검사."""
+    warnings = []
+    by_item = {x["item"]: x for x in raw.get("itemScores", [])}
+    items = []
+    for name, levels in ITEMS:
+        x = by_item.get(name)
+        if not x:
+            warnings.append(f"{name}: 채점 누락")
+            items.append({"item": name, "score": None, "max": levels[0], "reason": "(채점 누락)", "evidenceSeqs": [], "fixed": False})
+            continue
+        if not x.get("applicable", True):
+            if name == "끝인사":
+                items.append({**x, "score": None, "max": levels[0], "fixed": False, "na": True})
+                continue
+            warnings.append(f"{name}: '해당 없음'은 끝인사만 가능해서 채점한 점수를 그대로 씀")
+        score, fixed = x["score"], False
+        if score not in levels:
+            # 가까운 단계로 고침 (같으면 낮은 쪽)
+            score = min(levels, key=lambda v: (abs(v - x["score"]), v))
+            fixed = True
+            warnings.append(f"{name}: {x['score']}점 → 평가표 단계 {score}점으로 고침")
+        items.append({**x, "score": score, "max": levels[0], "fixed": fixed, "na": False})
+    scored = [x for x in items if not x["na"] and x["score"] is not None]
+    got = sum(x["score"] for x in scored)
+    text_max = sum(x["max"] for x in scored)  # 보통 80, 끝인사 '해당 없음'이면 70
+    total = round(got / text_max * 100) if text_max else 0
+    for kind in ("goodPoints", "improvements"):
+        for p in raw.get(kind, []):
+            if p["messageSeq"] not in learner_seqs:
+                warnings.append(f"{kind} 인용 오류: #{p['messageSeq']}는 상담사 발화가 아님")
+    return {**raw, "items": items, "textScore": got, "textMax": text_max, "totalScore": total, "grade": grade_from_score(total), "warnings": warnings}
+
+
+def client_fewshot_path(client_name: str | None) -> Path | None:
+    """고객사 이름 → 고객사별 예시 파일 (없으면 None)."""
+    if not client_name:
+        return None
+    path = CLIENTS_DIR / f"{client_name}.md"
+    return path if path.exists() else None
+
+
+def build_instructions(use_fewshot: bool, client_name: str | None) -> str:
+    """AI에게 주는 고정 부분: 채점 규칙 + 평가표 + (공통 예시 + 고객사별 예시). 매번 같아서 캐싱 할인을 받기 쉬움."""
+    text = INSTRUCTIONS + "\n\n" + read_local(RUBRIC_PATH)
+    if use_fewshot:
+        text += "\n\n# 채점 예시 (few-shot) · 공통\n" + read_local(FEWSHOT_PATH)
+        path = client_fewshot_path(client_name)
+        if path:
+            text += (
+                f"\n\n# 채점 예시 (few-shot) · 고객사별: {client_name}\n"
+                "아래는 이 고객사에만 적용되는 기준입니다. 공통 예시와 다르면 고객사 기준을 따릅니다.\n" + read_local(path)
+            )
+    return text
+
+
+def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, client_name: str | None = None) -> dict:
+    instructions = build_instructions(use_fewshot, client_name)
+    user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv['lines'])}"
+    started = time.time()
+    res = client.responses.create(
+        model=model,
+        instructions=instructions,
+        input=user_input,
+        text={"format": {"type": "json_schema", "name": "pandora_evaluation", "schema": output_schema(), "strict": True}},
+    )
+    raw = json.loads(res.output_text)
+    learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
+    out = postprocess(raw, learner_seqs)
+    u = res.usage
+    out["meta"] = {
+        "model": model,
+        "fewshot": use_fewshot,
+        "client": client_name if (use_fewshot and client_fewshot_path(client_name)) else None,
+        "seconds": round(time.time() - started, 1),
+        "input_tokens": getattr(u, "input_tokens", None),
+        "cached_tokens": getattr(getattr(u, "input_tokens_details", None), "cached_tokens", None),
+        "output_tokens": getattr(u, "output_tokens", None),
+    }
+    return out
+
+
+# ---------- 리포트 화면 ----------
+esc = emo.esc
+
+
+def score_cell(x: dict | None, other: dict | None) -> str:
+    if x is None:
+        return '<td class="muted">-</td>'
+    if x.get("na"):
+        return f'<td><div class="sc muted">해당 없음</div><div class="why">{esc(x["reason"])}</div></td>'
+    diff = other is not None and (other.get("score"), other.get("na")) != (x.get("score"), x.get("na"))
+    fixed = ' <span class="flag" title="AI가 평가표 단계에 없는 점수를 줘서 고침">고침</span>' if x.get("fixed") else ""
+    return (
+        f'<td><div class="sc{" diff" if diff else ""}">{x["score"] if x["score"] is not None else "-"}'
+        f'<span class="max"> / {x["max"]}</span>{fixed}</div>'
+        f'<div class="why">{esc(x["reason"])}'
+        + (f' <span class="muted">(근거 #{", #".join(map(str, x["evidenceSeqs"]))})</span>' if x.get("evidenceSeqs") else "")
+        + "</div></td>"
+    )
+
+
+def items_table(variants: list[tuple[str, dict]]) -> str:
+    head = "".join(f"<th>{esc(label)}</th>" for label, _ in variants)
+    rows = []
+    for name, levels in ITEMS:
+        cells = []
+        for k, (_, ev) in enumerate(variants):
+            x = next(i for i in ev["items"] if i["item"] == name)
+            other = None
+            if len(variants) > 1:
+                other = next(i for i in variants[1 - k][1]["items"] if i["item"] == name)
+            cells.append(score_cell(x, other))
+        rows.append(f'<tr><th class="iname">{esc(name)}<div class="muted">{levels[0]}점 · 단계 {"/".join(map(str, levels))}</div></th>{"".join(cells)}</tr>')
+    for name, mx in VOICE_ONLY:
+        rows.append(
+            f'<tr class="voice"><th class="iname">{esc(name)}<div class="muted">{mx}점</div></th>'
+            + "".join('<td class="muted">음성 분석 필요 (다음 단계)</td>' for _ in variants)
+            + "</tr>"
+        )
+    total = "".join(
+        f'<td><div class="sc">{ev["textScore"]}<span class="max"> / {ev["textMax"]}</span></div><div class="why">100점 환산 {ev["totalScore"]}점 · {ev["grade"]}등급</div></td>'
+        for _, ev in variants
+    )
+    rows.append(f'<tr class="sum"><th class="iname">합계 (글로 채점한 항목)</th>{total}</tr>')
+    return f'<table class="items"><thead><tr><th>평가항목</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+
+
+def full_report(ev: dict) -> str:
+    gp = "".join(f'<li><b>#{p["messageSeq"]}</b> "{esc(p["quote"])}"<br><span class="muted">→ {esc(p["reason"])}</span></li>' for p in ev["goodPoints"])
+    im = "".join(
+        f'<li><b>#{p["messageSeq"]}</b> "{esc(p["quote"])}"<br>문제: {esc(p["problem"])}<br><span class="better">이렇게: "{esc(p["betterExample"])}"</span></li>'
+        for p in ev["improvements"]
+    )
+    ck = "".join(
+        f'<li>{"✅" if c["done"] else "❌"} {esc(c["label"])}'
+        + (f' <span class="muted">(#{c["evidenceSeq"]})</span>' if c.get("evidenceSeq") is not None else "")
+        + "</li>"
+        for c in ev["checklist"]
+    ) or '<li class="muted">(시나리오 필수 절차 없음)</li>'
+    mi = "".join(
+        f'<li><b>{"빠뜨림" if m["kind"] == "missing" else "틀림"}</b> {esc(m["item"])}<br><span class="muted">고객 피해: {esc(m["impact"])}</span><br><span class="better">이렇게: "{esc(m["howToSay"])}"</span></li>'
+        for m in ev["missedInfo"]
+    ) or '<li class="muted">(없음)</li>'
+    h = ev["handoffReview"]
+    warn = "".join(f"<li>{esc(w)}</li>" for w in ev["warnings"])
+    return f"""<div class="report">
+<p class="summary">💬 {esc(ev["oneLineSummary"])}</p>
+<div class="cols">
+<div><h4>👍 잘한 점</h4><ul>{gp}</ul></div>
+<div><h4>🛠 개선할 점</h4><ul>{im}</ul></div>
+</div>
+<div class="cols">
+<div><h4>📋 필수 절차</h4><ul>{ck}</ul></div>
+<div><h4>⚠️ 빠뜨린·틀린 안내</h4><ul>{mi}</ul></div>
+</div>
+<div class="cols">
+<div><h4>🙂 감정 흐름으로 본 응대</h4><p>{esc(ev["emotionReview"])}</p></div>
+<div><h4>🔁 연결·이관</h4><p>필요 {"있음" if h["needed"] else "없음"} · 진행 {"함" if h["done"] else "안 함"}{" · " + esc(h["comment"]) if h["comment"] else ""}</p>
+<h4>🎯 가장 보완할 항목</h4><p><b>{esc(ev["recommendation"]["item"])}</b> — {esc(ev["recommendation"]["reason"])}</p></div>
+</div>
+{f'<details><summary>검사 메모 ({len(ev["warnings"])})</summary><ul class="muted">{warn}</ul></details>' if warn else ""}
+</div>"""
+
+
+def render(models: emo.Models, results: list[dict], created: datetime, model: str, client_name: str | None = None) -> str:
+    sections = []
+    for r in results:
+        variants = r["variants"]
+        badges = "".join(
+            f'<div class="badge-box"><div class="muted">{esc(label)}</div><div class="big">{ev["totalScore"]}<span>점</span> <b>{ev["grade"]}</b></div>'
+            f'<div class="muted small">{ev["meta"]["seconds"]}초 · 입력 {ev["meta"]["input_tokens"]} / 출력 {ev["meta"]["output_tokens"]} 토큰</div></div>'
+            for label, ev in variants
+        )
+        er = r["emotion"]
+        tps = emo.turning_points(models, er["turns"])
+        main_label, main_ev = variants[0]
+        others = "".join(
+            f"<details class=\"more\"><summary>{esc(label)} 리포트 전체 보기</summary>{full_report(ev)}</details>" for label, ev in variants[1:]
+        )
+        tr = "".join(
+            f'<div class="say"><span class="who">{"상담사" if l["role"] == "learner" else "고객"} #{l["seq"]}</span>{esc(l["content"])}</div>'
+            for l in r["lines"]
+        )
+        sections.append(
+            f"""<section><h2>{esc(r["title"])}</h2>
+<div class="badges">{badges}</div>
+<h3>평가표 점수{" (few-shot 있음 / 없음 비교 · 점수가 다른 칸은 강조)" if len(variants) > 1 else ""}</h3>{items_table(variants)}
+<h3>감정 온도 (위 = 화남, 아래 = 누그러짐)</h3>{emo.temp_chart(models, er["turns"], tps)}
+<h3>감정이 크게 바뀐 지점</h3>{emo.tp_cards(models, er["turns"], tps)}
+<h3>평가 리포트 ({esc(main_label)})</h3>{full_report(main_ev)}
+{others}
+<details class="more"><summary>대화 전문 보기</summary>{tr}</details>
+</section>"""
+        )
+    extra_css = """
+.badges { display:flex; gap:12px; flex-wrap:wrap; margin:8px 0; }
+.badge-box { border:1px solid var(--line); border-radius:10px; padding:10px 16px; min-width:180px; }
+.badge-box .big { font-size:28px; font-weight:700; } .badge-box .big span { font-size:14px; font-weight:400; margin-left:2px; }
+.badge-box .big b { font-size:18px; margin-left:8px; padding:2px 8px; border-radius:6px; background:var(--line); }
+.small { font-size:11px; }
+table.items { width:100%; max-width:1200px; }
+table.items th.iname { width:150px; color:var(--fg); font-size:13px; }
+table.items td { width:auto; }
+.sc { font-size:18px; font-weight:700; } .sc .max { font-size:12px; font-weight:400; color:var(--muted); }
+.sc.diff { color:var(--c1); }
+.why { font-size:12.5px; margin-top:2px; }
+tr.voice th, tr.voice td { opacity:.55; }
+tr.sum th, tr.sum td { border-top:2px solid var(--line); }
+.flag { font-size:11px; font-weight:600; color:var(--up); border:1px solid var(--up); border-radius:4px; padding:0 4px; margin-left:4px; }
+.report { max-width:1200px; }
+.report .summary { font-size:15px; font-weight:600; }
+.report .cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(380px, 1fr)); gap:8px 24px; }
+.report h4 { font-size:14px; margin:12px 0 4px; }
+.report ul { padding-left:18px; margin:0; font-size:13px; } .report li { margin-bottom:8px; }
+.report p { font-size:13px; margin:0 0 6px; }
+.better { color:var(--down); }
+"""
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>판도라 평가 리포트 시험</title>
+<style>{emo.report_css()}{extra_css}</style></head><body>
+<h1>판도라 평가 리포트 시험</h1>
+<p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 pandora-local/rubric.md · 채점 예시 pandora-local/fewshot/common.md{f" + clients/{esc(client_name)}.md" if client_name else ""}<br>
+평가표 11항목 중 글로 채점하는 8항목(80점)을 채점해 100점으로 환산합니다. 음성 전용 3항목(20점)은 '음성 분석 필요'로 둡니다. 끝인사가 '해당 없음'이면 70점 만점으로 환산합니다.<br>
+감정 그래프: 44감정·11감정 모델 평균, 회색 점선은 페르소나온 실습 중 감정(참고).</p>
+{"".join(sections)}
+</body></html>"""
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="판도라 채점 시험 도구")
+    ap.add_argument("--recent", type=int, help="DB의 최근 텍스트 연습 대화 N개")
+    ap.add_argument("--file", help="대화 JSON 파일: [{seq, role, content}] 또는 {title, lines}")
+    ap.add_argument("--fewshot", choices=["both", "on", "off"], default="both", help="few-shot 예시: 있음/없음 비교(both), 있음만(on), 없음만(off)")
+    ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 공통 예시와 함께 넣음)")
+    args = ap.parse_args()
+    if not (args.recent or args.file):
+        ap.print_help()
+        return
+
+    from openai import OpenAI
+
+    env = emo.load_env()
+    key = os.environ.get("OPENAI_API_KEY") or env.get("OPENAI_API_KEY")
+    if not key:
+        raise SystemExit(".env 에 OPENAI_API_KEY 가 필요합니다.")
+    model = os.environ.get("PANDORA_EVAL_MODEL") or env.get("PANDORA_EVAL_MODEL") or DEFAULT_MODEL
+    client = OpenAI(api_key=key)
+
+    convs = emo.load_file(args.file) if args.file else emo.load_recent(args.recent)
+    if not convs:
+        raise SystemExit("채점할 대화가 없습니다.")
+    variants = {"both": [True, False], "on": [True], "off": [False]}[args.fewshot]
+    if args.client and not client_fewshot_path(args.client):
+        print(f"※ {CLIENTS_DIR / (args.client + '.md')} 파일이 없어 공통 예시만으로 채점합니다.", file=sys.stderr)
+
+    models = emo.Models(emo.MAIN_MODELS)
+    jobs, results = [], []
+    for c in convs:
+        print(f"감정 분석: {c['title']}", file=sys.stderr)
+        er = emo.analyze_conversation(models, c)
+        sc_text = scenario_block(load_scenario(c), c.get("end_reason"))
+        emo_text = emotion_block(models, er)
+        results.append({"id": c.get("id"), "title": c["title"], "lines": c["lines"], "emotion": er, "variants": []})
+        for fs in variants:
+            jobs.append((len(results) - 1, fs, c, sc_text, emo_text))
+
+    print(f"채점 중… ({len(jobs)}건, 모델 {model})", file=sys.stderr)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [(i, fs, pool.submit(evaluate, client, model, c, s, e, fs, args.client)) for i, fs, c, s, e in jobs]
+        for i, fs, f in futures:
+            ev = f.result()
+            label = "few-shot 있음" if fs else "few-shot 없음"
+            results[i]["variants"].append((label, ev))
+            print(f"  - {results[i]['title']} · {label}: {ev['totalScore']}점 {ev['grade']} ({ev['meta']['seconds']}초)", file=sys.stderr)
+
+    created = datetime.now(emo.KST)
+    out = LOCAL / "reports" / created.strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "created": created.isoformat(),
+        "model": model,
+        "conversations": [
+            {"id": r["id"], "title": r["title"], "evaluations": {label: ev for label, ev in r["variants"]}} for r in results
+        ],
+    }
+    (out / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / "report.html").write_text(render(models, results, created, model, args.client if client_fewshot_path(args.client) else None), encoding="utf-8")
+    print(f"\n완료: {out / 'report.html'}")
+
+
+if __name__ == "__main__":
+    main()

@@ -228,7 +228,7 @@ def load_recent(n: int) -> list[dict]:
     sessions = supabase_get(
         url,
         key,
-        "sessions?select=id,started_at,mode,turn_count,scenarios(title)"
+        "sessions?select=id,started_at,mode,turn_count,end_reason,scenario_id,scenario_version,scenarios(title)"
         f"&cohort_id=in.({ids})&mode=eq.text&turn_count=gte.4&order=started_at.desc&limit={n}",
     )
     convs = []
@@ -242,6 +242,10 @@ def load_recent(n: int) -> list[dict]:
                 "id": s["id"],
                 "title": f"{(s.get('scenarios') or {}).get('title', '시나리오')} · {started:%Y-%m-%d %H:%M}",
                 "lines": msgs,
+                # 판도라 채점(evaluate.py)이 시나리오 정답 정보를 읽을 때 씀
+                "scenario_id": s.get("scenario_id"),
+                "scenario_version": s.get("scenario_version"),
+                "end_reason": s.get("end_reason"),
             }
         )
     return convs
@@ -455,6 +459,80 @@ def detail_table(models: Models, conv: dict) -> str:
     return f'<table class="detail"><thead><tr><th>바로 앞 상담사 말</th><th>고객 말</th>{mh}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
 
 
+def report_css() -> str:
+    """감정 분석 화면과 판도라 채점 리포트가 함께 쓰는 화면 스타일."""
+    colors = {
+    "anger": ("#fdecea", "#b71c1c", "#3b1f1f", "#ff8a80"),
+    "anxiety": ("#fff4e0", "#8a5300", "#3a2c12", "#ffc66d"),
+    "sad": ("#e8eefc", "#1f3f8a", "#1c2540", "#9db7ff"),
+    "positive": ("#e8f5e9", "#1b5e20", "#1f3322", "#a5d6a7"),
+    "neutral": ("#f0f0f2", "#555", "#2c2c2e", "#bbb"),
+    }
+    light = "".join(f".g-{k} {{ background:{bg}; color:{fg}; }}" for k, (bg, fg, _, _) in colors.items())
+    dark = "".join(f".g-{k} {{ background:{bg}; color:{fg}; }}" for k, (_, _, bg, fg) in colors.items())
+    return (
+        """:root { color-scheme: light dark; --fg:#1d1d1f; --bg:#fff; --muted:#86868b; --line:#e5e5ea; }
+@media (prefers-color-scheme: dark) { :root { --fg:#f5f5f7; --bg:#1c1c1e; --muted:#98989d; --line:#38383a; } }
+body { font-family: -apple-system, "Apple SD Gothic Neo", sans-serif; color:var(--fg); background:var(--bg); margin:24px; line-height:1.5; }
+h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:17px; margin:40px 0 4px; padding-top:16px; border-top:2px solid var(--line); }
+h3 { font-size:13px; color:var(--muted); font-weight:600; margin:16px 0 6px; }
+.note { color:var(--muted); font-size:13px; max-width:960px; }
+table { border-collapse:collapse; font-size:13px; }
+th, td { border-bottom:1px solid var(--line); padding:6px; text-align:left; vertical-align:top; }
+th { font-weight:600; color:var(--muted); font-size:12px; }
+table.models td { font-size:12px; }
+table.flow td { text-align:center; font-size:12px; min-width:76px; border:2px solid var(--bg); border-radius:6px; }
+table.flow .emo { font-size:18px; } table.flow .p { opacity:.7; }
+table.flow th.mname { white-space:nowrap; text-align:right; } td.ref, th.ref { color:var(--muted); font-size:12px; text-align:center; }
+table.detail { width:100%; } td.learner { width:20%; } td.customer { width:26%; }
+table.sent { margin-top:4px; font-size:12px; } table.sent td { padding:3px 4px; }
+.muted { color:var(--muted); }
+.chip { display:inline-block; padding:1px 6px; border-radius:10px; margin:1px 0; font-size:12px; white-space:nowrap; }
+.chip.weak { opacity:.5; }
+details { margin-top:4px; } summary { cursor:pointer; color:var(--muted); font-size:12px; }
+"""
+        + light
+        + """
+@media (prefers-color-scheme: dark) { """
+        + dark
+        + """ }
+:root { --c1:#257de0; --c2:#f47230; --c3:#00b894; --c4:#f2a600; --c5:#ee7fac; --ref:#8e8e93; }
+@media (prefers-color-scheme: dark) { :root { --c1:#338ced; --c2:#e76624; --c3:#00a888; --c4:#d28e05; --c5:#e24d8b; --ref:#98989d; } }
+:root { --up:#c62828; --down:#2e7d32; }
+@media (prefers-color-scheme: dark) { :root { --up:#ff6b6b; --down:#5fbf6a; } }
+svg.tchart { width:100%; max-width:900px; height:auto; overflow:visible; display:block; }
+.grid { stroke:var(--line); stroke-width:1; } .zero { stroke:var(--muted); stroke-width:1; opacity:.6; }
+.ax { fill:var(--muted); font-size:11px; }
+.tpline { stroke:var(--muted); stroke-width:1; stroke-dasharray:2 3; opacity:.6; }
+.tpbadge.up { fill:var(--up); } .tpbadge.down { fill:var(--down); }
+.tpnum { fill:#fff; font-size:11px; font-weight:700; }
+.tps { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; max-width:1100px; }
+.tp { border:1px solid var(--line); border-left:4px solid; border-radius:8px; padding:10px 12px; font-size:13px; }
+.tp.up { border-left-color:var(--up); } .tp.down { border-left-color:var(--down); }
+.tphead { font-weight:700; margin-bottom:6px; } .tp.up .tphead { color:var(--up); } .tp.down .tphead { color:var(--down); }
+.tphead .badge { margin-right:6px; }
+.say { margin:4px 0; } .say .who { display:inline-block; min-width:76px; color:var(--muted); font-size:12px; }
+.labels { margin-top:6px; font-size:12px; color:var(--muted); }
+details.more { margin-top:16px; } details.more > summary { font-size:13px; }
+.legend { position:sticky; top:0; z-index:1; background:var(--bg); padding:8px 0; border-bottom:1px solid var(--line); }
+.legend label { cursor:pointer; white-space:nowrap; } .legend input { margin:0 4px 0 0; vertical-align:middle; }
+.ln { fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+.ln.ref { stroke-dasharray:4 4; }
+.dot { stroke:var(--bg); stroke-width:2; } .hit { fill:transparent; cursor:default; }
+.pt:hover .dot { r:6; }
+.ln.c1 { stroke:var(--c1); } .dot.c1, .sw.c1 { fill:var(--c1); background:var(--c1); }
+.ln.c2 { stroke:var(--c2); } .dot.c2, .sw.c2 { fill:var(--c2); background:var(--c2); }
+.ln.c3 { stroke:var(--c3); } .dot.c3, .sw.c3 { fill:var(--c3); background:var(--c3); }
+.ln.c4 { stroke:var(--c4); } .dot.c4, .sw.c4 { fill:var(--c4); background:var(--c4); }
+.ln.c5 { stroke:var(--c5); } .dot.c5, .sw.c5 { fill:var(--c5); background:var(--c5); }
+.ln.ref { stroke:var(--ref); } .dot.ref { fill:var(--ref); }
+.sw.ref { background:repeating-linear-gradient(90deg, var(--ref) 0 4px, transparent 4px 7px); height:2px !important; }
+.legend { display:flex; flex-wrap:wrap; gap:4px 16px; font-size:12px; color:var(--fg); margin:4px 0 8px; }
+.legend .sw { display:inline-block; width:14px; height:4px; border-radius:2px; margin-right:6px; vertical-align:middle; }
+"""
+    )
+
+
 def render_html(models: Models, results: list[dict], created: datetime) -> str:
     model_rows = "".join(
         f"<tr><td>{esc(m['short'])}</td><td>{esc(m['repo'])}</td><td>{len(m['label_names'])}개</td><td>{esc(m['about'])}</td></tr>"
@@ -471,73 +549,11 @@ def render_html(models: Models, results: list[dict], created: datetime) -> str:
             f'<h3>대사별 감정 판단 (모델 칸은 위쪽 체크박스로 켜고 끌 수 있어요)</h3>{detail_table(models, c)}</section>'
         )
     sections = "".join(sections)
-    colors = {
-        "anger": ("#fdecea", "#b71c1c", "#3b1f1f", "#ff8a80"),
-        "anxiety": ("#fff4e0", "#8a5300", "#3a2c12", "#ffc66d"),
-        "sad": ("#e8eefc", "#1f3f8a", "#1c2540", "#9db7ff"),
-        "positive": ("#e8f5e9", "#1b5e20", "#1f3322", "#a5d6a7"),
-        "neutral": ("#f0f0f2", "#555", "#2c2c2e", "#bbb"),
-    }
-    light = "".join(f".g-{k} {{ background:{bg}; color:{fg}; }}" for k, (bg, fg, _, _) in colors.items())
-    dark = "".join(f".g-{k} {{ background:{bg}; color:{fg}; }}" for k, (_, _, bg, fg) in colors.items())
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>판도라 감정 분석 · 모델 비교</title>
 <style>
-:root {{ color-scheme: light dark; --fg:#1d1d1f; --bg:#fff; --muted:#86868b; --line:#e5e5ea; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --fg:#f5f5f7; --bg:#1c1c1e; --muted:#98989d; --line:#38383a; }} }}
-body {{ font-family: -apple-system, "Apple SD Gothic Neo", sans-serif; color:var(--fg); background:var(--bg); margin:24px; line-height:1.5; }}
-h1 {{ font-size:20px; margin:0 0 4px; }} h2 {{ font-size:17px; margin:40px 0 4px; padding-top:16px; border-top:2px solid var(--line); }}
-h3 {{ font-size:13px; color:var(--muted); font-weight:600; margin:16px 0 6px; }}
-.note {{ color:var(--muted); font-size:13px; max-width:960px; }}
-table {{ border-collapse:collapse; font-size:13px; }}
-th, td {{ border-bottom:1px solid var(--line); padding:6px; text-align:left; vertical-align:top; }}
-th {{ font-weight:600; color:var(--muted); font-size:12px; }}
-table.models td {{ font-size:12px; }}
-table.flow td {{ text-align:center; font-size:12px; min-width:76px; border:2px solid var(--bg); border-radius:6px; }}
-table.flow .emo {{ font-size:18px; }} table.flow .p {{ opacity:.7; }}
-table.flow th.mname {{ white-space:nowrap; text-align:right; }} td.ref, th.ref {{ color:var(--muted); font-size:12px; text-align:center; }}
-table.detail {{ width:100%; }} td.learner {{ width:20%; }} td.customer {{ width:26%; }}
-table.sent {{ margin-top:4px; font-size:12px; }} table.sent td {{ padding:3px 4px; }}
-.muted {{ color:var(--muted); }}
-.chip {{ display:inline-block; padding:1px 6px; border-radius:10px; margin:1px 0; font-size:12px; white-space:nowrap; }}
-.chip.weak {{ opacity:.5; }}
-details {{ margin-top:4px; }} summary {{ cursor:pointer; color:var(--muted); font-size:12px; }}
-{light}
-@media (prefers-color-scheme: dark) {{ {dark} }}
-:root {{ --c1:#257de0; --c2:#f47230; --c3:#00b894; --c4:#f2a600; --c5:#ee7fac; --ref:#8e8e93; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --c1:#338ced; --c2:#e76624; --c3:#00a888; --c4:#d28e05; --c5:#e24d8b; --ref:#98989d; }} }}
-:root {{ --up:#c62828; --down:#2e7d32; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --up:#ff6b6b; --down:#5fbf6a; }} }}
-svg.tchart {{ width:100%; max-width:900px; height:auto; overflow:visible; display:block; }}
-.grid {{ stroke:var(--line); stroke-width:1; }} .zero {{ stroke:var(--muted); stroke-width:1; opacity:.6; }}
-.ax {{ fill:var(--muted); font-size:11px; }}
-.tpline {{ stroke:var(--muted); stroke-width:1; stroke-dasharray:2 3; opacity:.6; }}
-.tpbadge.up {{ fill:var(--up); }} .tpbadge.down {{ fill:var(--down); }}
-.tpnum {{ fill:#fff; font-size:11px; font-weight:700; }}
-.tps {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; max-width:1100px; }}
-.tp {{ border:1px solid var(--line); border-left:4px solid; border-radius:8px; padding:10px 12px; font-size:13px; }}
-.tp.up {{ border-left-color:var(--up); }} .tp.down {{ border-left-color:var(--down); }}
-.tphead {{ font-weight:700; margin-bottom:6px; }} .tp.up .tphead {{ color:var(--up); }} .tp.down .tphead {{ color:var(--down); }}
-.tphead .badge {{ margin-right:6px; }}
-.say {{ margin:4px 0; }} .say .who {{ display:inline-block; min-width:76px; color:var(--muted); font-size:12px; }}
-.labels {{ margin-top:6px; font-size:12px; color:var(--muted); }}
-details.more {{ margin-top:16px; }} details.more > summary {{ font-size:13px; }}
-.legend {{ position:sticky; top:0; z-index:1; background:var(--bg); padding:8px 0; border-bottom:1px solid var(--line); }}
-.legend label {{ cursor:pointer; white-space:nowrap; }} .legend input {{ margin:0 4px 0 0; vertical-align:middle; }}
-.ln {{ fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }}
-.ln.ref {{ stroke-dasharray:4 4; }}
-.dot {{ stroke:var(--bg); stroke-width:2; }} .hit {{ fill:transparent; cursor:default; }}
-.pt:hover .dot {{ r:6; }}
-.ln.c1 {{ stroke:var(--c1); }} .dot.c1, .sw.c1 {{ fill:var(--c1); background:var(--c1); }}
-.ln.c2 {{ stroke:var(--c2); }} .dot.c2, .sw.c2 {{ fill:var(--c2); background:var(--c2); }}
-.ln.c3 {{ stroke:var(--c3); }} .dot.c3, .sw.c3 {{ fill:var(--c3); background:var(--c3); }}
-.ln.c4 {{ stroke:var(--c4); }} .dot.c4, .sw.c4 {{ fill:var(--c4); background:var(--c4); }}
-.ln.c5 {{ stroke:var(--c5); }} .dot.c5, .sw.c5 {{ fill:var(--c5); background:var(--c5); }}
-.ln.ref {{ stroke:var(--ref); }} .dot.ref {{ fill:var(--ref); }}
-.sw.ref {{ background:repeating-linear-gradient(90deg, var(--ref) 0 4px, transparent 4px 7px); height:2px !important; }}
-.legend {{ display:flex; flex-wrap:wrap; gap:4px 16px; font-size:12px; color:var(--fg); margin:4px 0 8px; }}
-.legend .sw {{ display:inline-block; width:14px; height:4px; border-radius:2px; margin-right:6px; vertical-align:middle; }}
+{report_css()}
 </style></head><body>
 <h1>판도라 감정 분석 · 모델 {len(models.loaded)}개 비교</h1>
 <p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 고객 발화마다 한국어 감정 모델로 감정을 뽑았습니다. 모델마다 감정 이름이 달라 공통 5묶음 색으로 칠했습니다.<br>
