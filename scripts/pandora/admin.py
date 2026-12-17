@@ -8,7 +8,8 @@
 # 리뷰 포인트:
 #   - 이 노트북에서만 열립니다(127.0.0.1). 로그인이 없으므로 외부에 열지 마세요.
 #   - 설정은 pandora-local/settings.json, 고객사 예시는 pandora-local/fewshot/clients/<이름>.md 에 저장합니다.
-#     공통 예시(common.md)와 평가표(rubric.md)는 실수로 바뀌지 않게 읽기 전용으로만 보여 줍니다.
+#     공통 예시(common.md)와 평가표(rubric.md)도 고칠 수 있고, 저장할 때마다 이전 내용을 pandora-local/backups/ 에 남깁니다.
+#     평가표의 항목 이름·점수 단계는 evaluate.py 의 ITEMS 에도 적혀 있어 함께 바꿔야 합니다(화면에 안내).
 #   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
 # =====================
 from __future__ import annotations
@@ -28,6 +29,9 @@ import evaluate as ev  # noqa: E402  (설정 읽기/쓰기·경로를 채점 도
 
 HOST, PORT = "127.0.0.1", 8765
 REPORTS_DIR = ev.LOCAL / "reports"
+# 쉬운 설명: 화면에서 고칠 수 있는 공통 문서 (저장 전 이전 내용을 BACKUP_DIR 에 자동 백업)
+DOCS = {"common": ev.FEWSHOT_PATH, "rubric": ev.RUBRIC_PATH}
+BACKUP_DIR = ev.LOCAL / "backups"
 PYTHON = sys.executable
 EVALUATE = Path(__file__).resolve().parent / "evaluate.py"
 # 쉬운 설명: 채점 모델 목록에 기본으로 보여 줄 이름. 그 밖의 모델은 직접 입력합니다.
@@ -156,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"name": name, "exists": exists, "content": path.read_text(encoding="utf-8") if exists else CLIENT_TEMPLATE.format(name=name)})
         if u.path == "/api/doc":
             name = (q.get("name") or [""])[0]
-            path = {"common": ev.FEWSHOT_PATH, "rubric": ev.RUBRIC_PATH}.get(name)
+            path = DOCS.get(name)
             if not path:
                 return self.send_json({"error": "없는 문서"}, 404)
             return self.send_json({"content": path.read_text(encoding="utf-8") if path.exists() else "(파일 없음)"})
@@ -199,6 +203,23 @@ class Handler(BaseHTTPRequestHandler):
             ev.CLIENTS_DIR.mkdir(parents=True, exist_ok=True)
             (ev.CLIENTS_DIR / f"{name}.md").write_text(content, encoding="utf-8")
             return self.send_json({"ok": True, "clients": list_clients()})
+
+        if u.path == "/api/doc":
+            # 쉬운 설명: 공통 예시·평가표 저장. 저장 전에 이전 내용을 backups/ 에 남겨 되돌릴 수 있게 함
+            name = str(body.get("name", ""))
+            path = DOCS.get(name)
+            if not path:
+                return self.send_json({"error": "없는 문서"}, 404)
+            content = str(body.get("content", ""))
+            if not content.strip():
+                return self.send_json({"error": "빈 내용은 저장할 수 없습니다."}, 400)
+            backup = None
+            if path.exists():
+                BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                backup = BACKUP_DIR / f"{path.stem}-{datetime.now():%Y%m%d-%H%M%S}.md"
+                backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+            path.write_text(content, encoding="utf-8")
+            return self.send_json({"ok": True, "backup": str(backup.relative_to(ev.LOCAL)) if backup else None})
 
         if u.path == "/api/run":
             with job_lock:
@@ -254,6 +275,9 @@ pre.log { background:var(--bg); border:1px solid var(--line); border-radius:8px;
 ul.reports { padding-left:18px; margin:6px 0; font-size:13px; }
 details pre { white-space:pre-wrap; font-size:12.5px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; max-height:360px; overflow:auto; }
 .soon { color:var(--muted); font-size:13px; margin-left:12px; }
+.tabs { display:flex; gap:8px; margin-bottom:8px; }
+.tabs button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+.warn { font-size:13px; border:1px solid #f2a600; background:rgba(242,166,0,.12); border-radius:8px; padding:8px 12px; margin-bottom:8px; }
 </style></head><body>
 <header><h1>판도라 관리</h1><span class="muted">이 노트북에서만 열리는 페이지예요 · 설정은 pandora-local/ 에 저장</span></header>
 <main>
@@ -282,12 +306,21 @@ details pre { white-space:pre-wrap; font-size:12.5px; background:var(--bg); bord
         <button class="primary" onclick="saveClient()" id="saveClientBtn" disabled>저장</button></div>
     </div>
   </div>
-  <details><summary class="muted">공통 예시(common.md) 보기 · 읽기 전용</summary><pre id="docCommon"></pre></details>
-  <details><summary class="muted">평가표(rubric.md) 보기 · 읽기 전용</summary><pre id="docRubric"></pre></details>
 </section>
 
 <section>
-  <h2>③ 채점 실행</h2>
+  <h2>③ 공통 예시 · 평가표 <span class="muted">(모든 고객사에 들어가는 기준)</span></h2>
+  <div class="tabs"><button id="tab-common" onclick="openDoc('common')">공통 예시 (common.md)</button><button id="tab-rubric" onclick="openDoc('rubric')">평가표 (rubric.md)</button></div>
+  <div class="warn" id="rubricWarn" hidden>⚠️ 평가표의 <b>항목 이름</b>이나 <b>점수 단계</b>(예: 5/3/1점)를 바꾸면 채점 도구 코드(evaluate.py)도 함께 바꿔야 해요. 바꾸기 전에 Claude에게 알려 주세요. 기준 문장이나 '글 기준 판단'은 자유롭게 고쳐도 돼요.</div>
+  <textarea id="docText" disabled></textarea>
+  <div class="bar"><span class="msg" id="docMsg"></span>
+    <button onclick="openDoc(currentDoc)" id="docRevert" disabled>되돌리기</button>
+    <button class="primary" onclick="saveDoc()" id="docSave" disabled>저장</button></div>
+  <div class="muted">저장할 때마다 이전 내용이 pandora-local/backups/ 에 자동으로 남아요.</div>
+</section>
+
+<section>
+  <h2>④ 채점 실행</h2>
   <label class="row">대화 <select id="runRecent"><option value="1">최근 연습 대화 1개</option><option value="3" selected>최근 연습 대화 3개</option><option value="5">최근 연습 대화 5개</option></select></label>
   <label class="row">고객사 <select id="runClient"></select></label>
   <label class="row">few-shot <select id="runFewshot"><option value="on">있음</option><option value="both">있음 / 없음 비교</option><option value="off">없음</option></select></label>
@@ -348,9 +381,24 @@ async function load() {
   $('emoChecks').innerHTML = state.emotionModels.map((m) =>
     '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
   renderClients(); renderReports(); renderJob();
-  const [c, r] = await Promise.all([api('/api/doc?name=common'), api('/api/doc?name=rubric')]);
-  $('docCommon').textContent = c.content; $('docRubric').textContent = r.content;
   if (state.job.running) startPolling();
+}
+let currentDoc = null;
+async function openDoc(name) {
+  try {
+    const r = await api('/api/doc?name=' + name);
+    currentDoc = name; $('docText').value = r.content; $('docText').disabled = false;
+    $('docSave').disabled = false; $('docRevert').disabled = false;
+    $('rubricWarn').hidden = name !== 'rubric';
+    $('tab-common').className = name === 'common' ? 'on' : ''; $('tab-rubric').className = name === 'rubric' ? 'on' : '';
+    flash('docMsg', '', true);
+  } catch (e) { flash('docMsg', e.message, false); }
+}
+async function saveDoc() {
+  try {
+    const r = await api('/api/doc', { name: currentDoc, content: $('docText').value });
+    flash('docMsg', '저장했어요' + (r.backup ? ' · 이전 내용 백업: ' + r.backup : ''), true);
+  } catch (e) { flash('docMsg', e.message, false); }
 }
 async function saveSettings() {
   try {
