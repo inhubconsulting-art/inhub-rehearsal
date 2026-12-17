@@ -1,0 +1,410 @@
+# ===== 쉬운 설명 =====
+# 무엇: 판도라 관리 페이지(노트북용). 브라우저에서
+#       ① 채점 모델·감정 분석 모델·기본 고객사를 고르고 ② 고객사별 few-shot 예시를 보고 고치고
+#       ③ 버튼으로 채점(evaluate.py)을 돌려 리포트를 열 수 있습니다.
+# 언제: 판도라 설정을 바꾸거나 채점을 시험할 때. 실행 (저장소 맨 위 폴더에서):
+#       scripts/pandora/.venv/bin/python scripts/pandora/admin.py
+#       → 브라우저에서 http://localhost:8765
+# 리뷰 포인트:
+#   - 이 노트북에서만 열립니다(127.0.0.1). 로그인이 없으므로 외부에 열지 마세요.
+#   - 설정은 pandora-local/settings.json, 고객사 예시는 pandora-local/fewshot/clients/<이름>.md 에 저장합니다.
+#     공통 예시(common.md)와 평가표(rubric.md)는 실수로 바뀌지 않게 읽기 전용으로만 보여 줍니다.
+#   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
+# =====================
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import threading
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import evaluate as ev  # noqa: E402  (설정 읽기/쓰기·경로를 채점 도구와 함께 씀)
+
+HOST, PORT = "127.0.0.1", 8765
+REPORTS_DIR = ev.LOCAL / "reports"
+PYTHON = sys.executable
+EVALUATE = Path(__file__).resolve().parent / "evaluate.py"
+# 쉬운 설명: 채점 모델 목록에 기본으로 보여 줄 이름. 그 밖의 모델은 직접 입력합니다.
+KNOWN_EVAL_MODELS = [ev.DEFAULT_MODEL]
+# 쉬운 설명: 고객사 이름에 쓸 수 있는 글자 (한글·영문·숫자·띄어쓰기·-·_). 파일 경로 장난을 막습니다.
+NAME_RE = re.compile(r"^[0-9A-Za-z가-힣 _\-]{1,40}$")
+
+CLIENT_TEMPLATE = """# {name} 채점 예시 (고객사별)
+
+이 고객사에만 적용되는 기준만 적습니다. 공통 예시(common.md)와 다르면 이 파일이 우선합니다.
+자료에 없는 내용은 지어내지 말고 비워 둡니다.
+
+## 고객사 정보
+- 맞이인사 표준 멘트:
+- 끝인사 표준 멘트:
+- 부서 연결 대표번호·연결 멘트:
+- 기관 전용 용어 / 쓰면 안 되는 표현:
+
+## [평가항목 이름] (점수 단계)
+### ○점
+- 고객:
+- 상담사:
+- 이유:
+"""
+
+# ---------- 채점 실행 (한 번에 하나) ----------
+job_lock = threading.Lock()
+job = {"running": False, "log": [], "report": None, "started": None, "ok": None}
+
+
+def run_job(args: list[str]) -> None:
+    proc = subprocess.Popen(
+        [PYTHON, str(EVALUATE), *args],
+        cwd=str(ev.emo.ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout
+    for line in proc.stdout:
+        line = line.rstrip()
+        # 모델 불러오기 진행 막대 같은 잡음은 숨김
+        if not line or "Loading weights" in line or "Warning" in line or "it/s]" in line:
+            continue
+        job["log"].append(line)
+        m = re.search(r"완료: (.+report\.html)", line)
+        if m:
+            job["report"] = Path(m.group(1)).parent.name
+    proc.wait()
+    job["ok"] = proc.returncode == 0
+    if not job["ok"]:
+        job["log"].append(f"※ 채점이 실패했습니다 (종료 코드 {proc.returncode}). 위 메시지를 확인하세요.")
+    job["running"] = False
+
+
+def list_clients() -> list[str]:
+    if not ev.CLIENTS_DIR.exists():
+        return []
+    return sorted(p.stem for p in ev.CLIENTS_DIR.glob("*.md") if not p.name.startswith("_"))
+
+
+def list_reports() -> list[dict]:
+    if not REPORTS_DIR.exists():
+        return []
+    out = []
+    for d in sorted(REPORTS_DIR.iterdir(), reverse=True)[:15]:
+        if (d / "report.html").exists():
+            meta = {}
+            try:
+                data = json.loads((d / "result.json").read_text(encoding="utf-8"))
+                meta = {"model": data.get("model"), "count": len(data.get("conversations", []))}
+            except (ValueError, OSError):
+                pass
+            out.append({"id": d.name, **meta})
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):  # 터미널을 조용하게
+        pass
+
+    # --- 응답 도우미 ---
+    def send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, data, code: int = 200) -> None:
+        self.send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def read_json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+
+    def same_origin(self) -> bool:
+        # 다른 웹사이트가 이 페이지로 몰래 요청을 보내지 못하게 막음
+        origin = self.headers.get("Origin")
+        return origin is None or origin in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
+
+    # --- GET ---
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/":
+            return self.send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        if u.path == "/api/state":
+            return self.send_json(
+                {
+                    "settings": ev.load_settings(),
+                    "knownEvalModels": KNOWN_EVAL_MODELS,
+                    "emotionModels": [{"key": m["key"], "short": m["short"], "about": m["about"]} for m in ev.emo.MODELS],
+                    "clients": list_clients(),
+                    "reports": list_reports(),
+                    "job": job,
+                }
+            )
+        if u.path == "/api/client":
+            name = (q.get("name") or [""])[0]
+            if not NAME_RE.match(name):
+                return self.send_json({"error": "고객사 이름이 올바르지 않습니다."}, 400)
+            path = ev.CLIENTS_DIR / f"{name}.md"
+            exists = path.exists()
+            return self.send_json({"name": name, "exists": exists, "content": path.read_text(encoding="utf-8") if exists else CLIENT_TEMPLATE.format(name=name)})
+        if u.path == "/api/doc":
+            name = (q.get("name") or [""])[0]
+            path = {"common": ev.FEWSHOT_PATH, "rubric": ev.RUBRIC_PATH}.get(name)
+            if not path:
+                return self.send_json({"error": "없는 문서"}, 404)
+            return self.send_json({"content": path.read_text(encoding="utf-8") if path.exists() else "(파일 없음)"})
+        m = re.match(r"^/reports/([0-9\-]+)/report\.html$", u.path)
+        if m:
+            path = REPORTS_DIR / m.group(1) / "report.html"
+            if path.exists():
+                return self.send(200, path.read_bytes(), "text/html; charset=utf-8")
+        return self.send_json({"error": "없는 주소"}, 404)
+
+    # --- POST ---
+    def do_POST(self):
+        if not self.same_origin():
+            return self.send_json({"error": "허용되지 않은 요청"}, 403)
+        u = urllib.parse.urlparse(self.path)
+        try:
+            body = self.read_json()
+        except ValueError:
+            return self.send_json({"error": "요청 형식 오류"}, 400)
+
+        if u.path == "/api/settings":
+            model = str(body.get("evalModel", "")).strip()
+            if model and not re.match(r"^[0-9A-Za-z.\-_:]{1,60}$", model):
+                return self.send_json({"error": "채점 모델 이름에 쓸 수 없는 글자가 있습니다."}, 400)
+            valid = {m["key"] for m in ev.emo.MODELS}
+            emo_keys = [k for k in body.get("emotionModels", []) if k in valid]
+            if not emo_keys:
+                return self.send_json({"error": "감정 분석 모델을 하나 이상 골라 주세요."}, 400)
+            client = str(body.get("defaultClient", "")).strip()
+            if client and client not in list_clients():
+                return self.send_json({"error": "없는 고객사입니다."}, 400)
+            saved = ev.save_settings({"evalModel": model, "emotionModels": emo_keys, "defaultClient": client})
+            return self.send_json({"ok": True, "settings": saved})
+
+        if u.path == "/api/client":
+            name = str(body.get("name", "")).strip()
+            if not NAME_RE.match(name):
+                return self.send_json({"error": "고객사 이름은 한글·영문·숫자·띄어쓰기·-·_ 로 40자 이내여야 합니다."}, 400)
+            content = str(body.get("content", ""))
+            ev.CLIENTS_DIR.mkdir(parents=True, exist_ok=True)
+            (ev.CLIENTS_DIR / f"{name}.md").write_text(content, encoding="utf-8")
+            return self.send_json({"ok": True, "clients": list_clients()})
+
+        if u.path == "/api/run":
+            with job_lock:
+                if job["running"]:
+                    return self.send_json({"error": "이미 채점 중입니다."}, 409)
+                recent = int(body.get("recent") or 3)
+                if not 1 <= recent <= 10:
+                    return self.send_json({"error": "대화 수는 1~10개입니다."}, 400)
+                fewshot = body.get("fewshot") if body.get("fewshot") in ("both", "on", "off") else "on"
+                args = ["--recent", str(recent), "--fewshot", fewshot]
+                client = str(body.get("client", "")).strip()
+                if client:
+                    if client not in list_clients():
+                        return self.send_json({"error": "없는 고객사입니다."}, 400)
+                    args += ["--client", client]
+                else:
+                    args += ["--client", ""]  # 기본 고객사를 쓰지 않고 공통만
+                job.update(running=True, log=[f"[{datetime.now():%H:%M:%S}] 채점 시작: {' '.join(args)}"], report=None, ok=None, started=datetime.now().isoformat())
+                threading.Thread(target=run_job, args=(args,), daemon=True).start()
+            return self.send_json({"ok": True})
+
+        return self.send_json({"error": "없는 주소"}, 404)
+
+
+PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>판도라 관리</title>
+<style>
+:root { color-scheme: light dark; --fg:#1d1d1f; --bg:#fff; --card:#f7f7f9; --muted:#86868b; --line:#e5e5ea; --acc:#257de0; --ok:#2e7d32; --err:#c62828; }
+@media (prefers-color-scheme: dark) { :root { --fg:#f5f5f7; --bg:#1c1c1e; --card:#2a2a2d; --muted:#98989d; --line:#38383a; --acc:#338ced; --ok:#5fbf6a; --err:#ff6b6b; } }
+* { box-sizing:border-box; }
+body { font-family:-apple-system,"Apple SD Gothic Neo",sans-serif; color:var(--fg); background:var(--bg); margin:0; line-height:1.5; }
+header { display:flex; align-items:center; justify-content:space-between; padding:16px 24px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; }
+h1 { font-size:18px; margin:0; } h2 { font-size:15px; margin:0 0 12px; }
+main { max-width:1100px; margin:0 auto; padding:16px 24px 48px; display:grid; gap:16px; }
+section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 20px; }
+label.row { display:grid; grid-template-columns:110px 1fr; gap:12px; align-items:center; margin:8px 0; font-size:14px; }
+input[type=text], select, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:6px 10px; }
+input[type=text], select { max-width:320px; width:100%; }
+textarea { width:100%; min-height:420px; font-family:ui-monospace,Menlo,monospace; font-size:13px; line-height:1.55; }
+button { font:inherit; font-size:14px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); padding:6px 14px; cursor:pointer; }
+button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+button:disabled { opacity:.5; cursor:default; }
+.muted { color:var(--muted); font-size:13px; }
+.checks label { margin-right:16px; font-size:14px; }
+.split { display:grid; grid-template-columns:200px 1fr; gap:16px; }
+.list button { display:block; width:100%; text-align:left; margin-bottom:6px; }
+.list button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+.bar { display:flex; gap:8px; justify-content:flex-end; margin-top:8px; align-items:center; }
+.msg { font-size:13px; margin-right:auto; }
+.msg.ok { color:var(--ok); } .msg.err { color:var(--err); }
+pre.log { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12.5px; max-height:220px; overflow:auto; white-space:pre-wrap; margin:8px 0; }
+ul.reports { padding-left:18px; margin:6px 0; font-size:13px; }
+details pre { white-space:pre-wrap; font-size:12.5px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; max-height:360px; overflow:auto; }
+.soon { color:var(--muted); font-size:13px; margin-left:12px; }
+</style></head><body>
+<header><h1>판도라 관리</h1><span class="muted">이 노트북에서만 열리는 페이지예요 · 설정은 pandora-local/ 에 저장</span></header>
+<main>
+
+<section>
+  <h2>① 모델 설정</h2>
+  <label class="row">채점 모델
+    <span><input type="text" id="evalModel" list="evalModels" placeholder="비우면 기본값">
+    <datalist id="evalModels"></datalist>
+    <span class="soon">Gemini — 준비 중</span></span>
+  </label>
+  <label class="row">감정 분석 <span class="checks" id="emoChecks"></span></label>
+  <label class="row">기본 고객사 <select id="defaultClient"></select></label>
+  <div class="bar"><span class="msg" id="setMsg"></span><button class="primary" onclick="saveSettings()">설정 저장</button></div>
+</section>
+
+<section>
+  <h2>② 고객사 few-shot</h2>
+  <div class="split">
+    <div class="list"><div id="clientList"></div><button onclick="newClient()">+ 새 고객사</button></div>
+    <div>
+      <div class="muted" id="clientTitle">왼쪽에서 고객사를 고르거나 새로 만드세요.</div>
+      <textarea id="clientText" disabled></textarea>
+      <div class="bar"><span class="msg" id="clientMsg"></span>
+        <button onclick="reloadClient()" id="revertBtn" disabled>되돌리기</button>
+        <button class="primary" onclick="saveClient()" id="saveClientBtn" disabled>저장</button></div>
+    </div>
+  </div>
+  <details><summary class="muted">공통 예시(common.md) 보기 · 읽기 전용</summary><pre id="docCommon"></pre></details>
+  <details><summary class="muted">평가표(rubric.md) 보기 · 읽기 전용</summary><pre id="docRubric"></pre></details>
+</section>
+
+<section>
+  <h2>③ 채점 실행</h2>
+  <label class="row">대화 <select id="runRecent"><option value="1">최근 연습 대화 1개</option><option value="3" selected>최근 연습 대화 3개</option><option value="5">최근 연습 대화 5개</option></select></label>
+  <label class="row">고객사 <select id="runClient"></select></label>
+  <label class="row">few-shot <select id="runFewshot"><option value="on">있음</option><option value="both">있음 / 없음 비교</option><option value="off">없음</option></select></label>
+  <div class="muted">채점 모델·감정 분석은 위 ①의 저장된 설정을 씁니다. 대화 1개당 약 10~15초 걸려요.</div>
+  <div class="bar"><span class="msg" id="runMsg"></span><button class="primary" id="runBtn" onclick="run()">▶ 채점하기</button></div>
+  <pre class="log" id="log" hidden></pre>
+  <div class="muted">지난 리포트</div><ul class="reports" id="reports"></ul>
+</section>
+</main>
+<script>
+let state = null, currentClient = null, polling = null;
+const $ = (id) => document.getElementById(id);
+function flash(id, text, ok) { const el = $(id); el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); }
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || '오류');
+  return data;
+}
+function fillClientSelect(sel, value, emptyLabel) {
+  sel.innerHTML = '';
+  const o = document.createElement('option'); o.value = ''; o.textContent = emptyLabel; sel.appendChild(o);
+  for (const c of state.clients) { const op = document.createElement('option'); op.value = c; op.textContent = c; sel.appendChild(op); }
+  sel.value = value || '';
+}
+function renderClients() {
+  const box = $('clientList'); box.innerHTML = '';
+  if (!state.clients.length) box.innerHTML = '<div class="muted" style="margin-bottom:8px">아직 없어요</div>';
+  for (const c of state.clients) {
+    const b = document.createElement('button'); b.textContent = c; if (c === currentClient) b.className = 'on';
+    b.onclick = () => openClient(c); box.appendChild(b);
+  }
+  fillClientSelect($('defaultClient'), state.settings.defaultClient, '(없음 · 공통 예시만)');
+  fillClientSelect($('runClient'), $('runClient').value || state.settings.defaultClient, '(없음 · 공통 예시만)');
+}
+function renderReports() {
+  const ul = $('reports'); ul.innerHTML = '';
+  for (const r of state.reports) {
+    const li = document.createElement('li');
+    const a = document.createElement('a'); a.href = '/reports/' + r.id + '/report.html'; a.target = '_blank';
+    a.textContent = r.id.replace(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/, '$2/$3 $4:$5');
+    li.appendChild(a); li.append(' · ' + (r.model || '-') + ' · 대화 ' + (r.count ?? '-') + '개'); ul.appendChild(li);
+  }
+  if (!state.reports.length) ul.innerHTML = '<li class="muted">없음</li>';
+}
+function renderJob() {
+  const j = state.job, log = $('log');
+  if (j.log.length) { log.hidden = false; log.textContent = j.log.join('\n'); log.scrollTop = log.scrollHeight; }
+  $('runBtn').disabled = j.running;
+  if (j.running) flash('runMsg', '채점 중…', true);
+  else if (j.ok && j.report) { $('runMsg').innerHTML = '완료 · <a target="_blank" href="/reports/' + j.report + '/report.html">리포트 열기</a>'; $('runMsg').className = 'msg ok'; }
+  else if (j.ok === false) flash('runMsg', '실패 — 아래 메시지를 확인하세요', false);
+}
+async function load() {
+  state = await api('/api/state');
+  $('evalModel').value = state.settings.evalModel;
+  $('evalModels').innerHTML = state.knownEvalModels.map((m) => '<option value="' + m + '">').join('');
+  $('emoChecks').innerHTML = state.emotionModels.map((m) =>
+    '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
+  renderClients(); renderReports(); renderJob();
+  const [c, r] = await Promise.all([api('/api/doc?name=common'), api('/api/doc?name=rubric')]);
+  $('docCommon').textContent = c.content; $('docRubric').textContent = r.content;
+  if (state.job.running) startPolling();
+}
+async function saveSettings() {
+  try {
+    const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value });
+    state.settings = r.settings; flash('setMsg', '저장했어요', true);
+  } catch (e) { flash('setMsg', e.message, false); }
+}
+async function openClient(name) {
+  try {
+    const r = await api('/api/client?name=' + encodeURIComponent(name));
+    currentClient = name; $('clientText').value = r.content; $('clientText').disabled = false;
+    $('saveClientBtn').disabled = false; $('revertBtn').disabled = false;
+    $('clientTitle').textContent = name + '.md' + (r.exists ? '' : ' (새 파일 · 저장 전)');
+    flash('clientMsg', '', true); renderClients();
+  } catch (e) { flash('clientMsg', e.message, false); }
+}
+function reloadClient() { if (currentClient) openClient(currentClient); }
+function newClient() {
+  const name = prompt('새 고객사 이름 (예: 안산도시공사)');
+  if (name) openClient(name.trim());
+}
+async function saveClient() {
+  try {
+    const r = await api('/api/client', { name: currentClient, content: $('clientText').value });
+    state.clients = r.clients; $('clientTitle').textContent = currentClient + '.md';
+    flash('clientMsg', '저장했어요', true); renderClients();
+  } catch (e) { flash('clientMsg', e.message, false); }
+}
+async function run() {
+  try {
+    await api('/api/run', { recent: Number($('runRecent').value), client: $('runClient').value, fewshot: $('runFewshot').value });
+    startPolling();
+  } catch (e) { flash('runMsg', e.message, false); }
+}
+function startPolling() {
+  clearInterval(polling);
+  polling = setInterval(async () => {
+    state = await api('/api/state'); renderJob();
+    if (!state.job.running) { clearInterval(polling); renderReports(); }
+  }, 1500);
+}
+load();
+</script></body></html>"""
+
+
+def main() -> None:
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"판도라 관리 페이지: http://localhost:{PORT}  (끄려면 Ctrl+C)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

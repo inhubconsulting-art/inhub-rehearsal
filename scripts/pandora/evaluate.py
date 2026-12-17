@@ -35,8 +35,37 @@ RUBRIC_PATH = LOCAL / "rubric.md"
 FEWSHOT_PATH = LOCAL / "fewshot" / "common.md"
 # 쉬운 설명: 고객사별 채점 예시 폴더. --client 안산도시공사 → fewshot/clients/안산도시공사.md 를 공통 예시 뒤에 붙임
 CLIENTS_DIR = LOCAL / "fewshot" / "clients"
-# 쉬운 설명: 채점 모델. .env 의 PANDORA_EVAL_MODEL 로 바꿀 수 있습니다.
+# 쉬운 설명: 채점 모델 기본값. 판도라 관리 페이지(admin.py)의 설정 > .env 의 PANDORA_EVAL_MODEL > 이 값 순서로 정합니다.
 DEFAULT_MODEL = "gpt-5.4-mini"
+# 쉬운 설명: 판도라 설정 파일. 관리 페이지(scripts/pandora/admin.py)가 저장하고 채점 도구가 읽습니다.
+#   나중에 웹 관리자(DB)로 옮길 때는 load_settings() 만 DB 에서 읽도록 바꾸면 됩니다. 칸 이름도 DB 표와 같게 씁니다.
+SETTINGS_PATH = LOCAL / "settings.json"
+DEFAULT_SETTINGS = {
+    "evalModel": "",  # 비어 있으면 .env 또는 DEFAULT_MODEL
+    "emotionModels": ["m44", "m11"],  # emotion/analyze.py 의 MODELS key
+    "defaultClient": "",  # 비어 있으면 공통 예시만
+}
+
+
+def load_settings() -> dict:
+    """판도라 설정 읽기 (파일이 없거나 깨졌으면 기본값)."""
+    data = dict(DEFAULT_SETTINGS)
+    if SETTINGS_PATH.exists():
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            data.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
+        except (ValueError, OSError) as e:
+            print(f"※ 설정 파일을 읽지 못해 기본값을 씁니다: {e}", file=sys.stderr)
+    valid = {m["key"] for m in emo.MODELS}
+    data["emotionModels"] = [k for k in data.get("emotionModels") or [] if k in valid] or list(DEFAULT_SETTINGS["emotionModels"])
+    return data
+
+
+def save_settings(data: dict) -> dict:
+    merged = {**DEFAULT_SETTINGS, **{k: v for k, v in data.items() if k in DEFAULT_SETTINGS}}
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
 
 # 쉬운 설명: 글로 채점하는 평가표 8항목과 각 항목에서 고를 수 있는 점수 단계 (rubric.md 와 같아야 함)
 ITEMS: list[tuple[str, list[int]]] = [
@@ -315,10 +344,11 @@ def items_table(variants: list[tuple[str, dict]]) -> str:
             + "</tr>"
         )
     total = "".join(
-        f'<td><div class="sc">{ev["textScore"]}<span class="max"> / {ev["textMax"]}</span></div><div class="why">100점 환산 {ev["totalScore"]}점 · {ev["grade"]}등급</div></td>'
+        f'<td><div class="sc">{ev["totalScore"]}점<span class="max"> · {ev["grade"]}등급 (100점 환산)</span></div>'
+        f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 20점{"과 끝인사(해당 없음)" if ev["textMax"] < TEXT_MAX else ""} 제외</div></td>'
         for _, ev in variants
     )
-    rows.append(f'<tr class="sum"><th class="iname">합계 (글로 채점한 항목)</th>{total}</tr>')
+    rows.append(f'<tr class="sum"><th class="iname">총점</th>{total}</tr>')
     return f'<table class="items"><thead><tr><th>평가항목</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
 
 
@@ -429,8 +459,12 @@ def main() -> None:
     ap.add_argument("--recent", type=int, help="DB의 최근 텍스트 연습 대화 N개")
     ap.add_argument("--file", help="대화 JSON 파일: [{seq, role, content}] 또는 {title, lines}")
     ap.add_argument("--fewshot", choices=["both", "on", "off"], default="both", help="few-shot 예시: 있음/없음 비교(both), 있음만(on), 없음만(off)")
-    ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 공통 예시와 함께 넣음)")
+    ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 공통 예시와 함께 넣음). 없으면 설정의 기본 고객사")
+    ap.add_argument("--model", help="채점 모델 (없으면 설정 → .env → 기본값)")
     args = ap.parse_args()
+    settings = load_settings()
+    if args.client is None:
+        args.client = settings["defaultClient"] or None
     if not (args.recent or args.file):
         ap.print_help()
         return
@@ -441,7 +475,7 @@ def main() -> None:
     key = os.environ.get("OPENAI_API_KEY") or env.get("OPENAI_API_KEY")
     if not key:
         raise SystemExit(".env 에 OPENAI_API_KEY 가 필요합니다.")
-    model = os.environ.get("PANDORA_EVAL_MODEL") or env.get("PANDORA_EVAL_MODEL") or DEFAULT_MODEL
+    model = args.model or settings["evalModel"] or os.environ.get("PANDORA_EVAL_MODEL") or env.get("PANDORA_EVAL_MODEL") or DEFAULT_MODEL
     client = OpenAI(api_key=key)
 
     convs = emo.load_file(args.file) if args.file else emo.load_recent(args.recent)
@@ -451,7 +485,7 @@ def main() -> None:
     if args.client and not client_fewshot_path(args.client):
         print(f"※ {CLIENTS_DIR / (args.client + '.md')} 파일이 없어 공통 예시만으로 채점합니다.", file=sys.stderr)
 
-    models = emo.Models(emo.MAIN_MODELS)
+    models = emo.Models(settings["emotionModels"])
     jobs, results = [], []
     for c in convs:
         print(f"감정 분석: {c['title']}", file=sys.stderr)
