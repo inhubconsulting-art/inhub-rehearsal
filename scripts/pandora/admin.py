@@ -283,7 +283,9 @@ class Handler(BaseHTTPRequestHandler):
             rubric = str(body.get("defaultRubric", "")).strip()
             if rubric not in ev.list_rubrics():
                 return self.send_json({"error": "기본 평가표를 골라 주세요."}, 400)
-            saved = save_settings_keep(evalModel=model, emotionModels=emo_keys, defaultClient=client, defaultRubric=rubric)
+            saved = save_settings_keep(
+                evalModel=model, emotionModels=emo_keys, defaultClient=client, defaultRubric=rubric, pseudonymize=bool(body.get("pseudonymize", True))
+            )
             return self.send_json({"ok": True, "settings": saved})
 
         if u.path == "/api/client":
@@ -486,7 +488,8 @@ details.help .step { font-weight:600; }
   <table>
     <tr><th style="width:150px">칸</th><th>할 수 있는 것</th></tr>
     <tr><td>▶ 연습 상담 → 웹 리포트</td><td><b>자동 채점</b>을 켜 두면 새로 끝난 연습 상담을 알아서 채점해 웹 리포트 화면에 올려요. 목록의 <b>판도라 채점 / 다시 채점</b> 버튼으로 상담 하나만 채점할 수도 있어요. 이 페이지를 끄면 자동 채점도 꺼져요.</td></tr>
-    <tr><td>① 모델 설정</td><td><b>채점 모델</b>, <b>감정 분석 모델</b>, <b>기본 고객사</b>(자동 채점에 쓰는 고객사), <b>기본 평가표</b>(고객사가 없거나 고객사에 평가표를 연결하지 않았을 때)를 고르고 <b>설정 저장</b>.</td></tr>
+    <tr><td>① 모델 설정</td><td><b>채점 모델</b>, <b>감정 분석 모델</b>, <b>기본 고객사</b>(자동 채점에 쓰는 고객사), <b>기본 평가표</b>(고객사가 없거나 고객사에 평가표를 연결하지 않았을 때), <b>가명처리</b> 켜기/끄기를 고르고 <b>설정 저장</b>.
+      가명처리를 켜면 감정 분석은 원문으로 하고, 채점 AI(OpenAI)에는 이름·번호 등을 [이름1]처럼 가린 대화만 보내요. DB의 대화 원문은 바뀌지 않아요.</td></tr>
     <tr><td>② 고객사</td><td>고객사마다 <b>이 고객사의 평가표</b>를 연결하고, 그 고객사만의 기준(표준 멘트·실제 평가 기록)을 <b>고객사 예시</b>로 적어요.</td></tr>
     <tr><td>③ 평가표</td><td>평가표를 고르고 <b>평가표</b> / <b>짝 예시</b> 탭에서 고쳐요. <b>+ 새 평가표</b>로 기존 평가표를 복사해 새로 만들어요. 저장할 때마다 이전 내용이 <code>pandora-local/backups/</code>에 남아요.</td></tr>
     <tr><td>④ 채점 실행</td><td>최근 연습 대화로 채점을 <b>시험</b>해요(웹 리포트·DB에는 저장 안 함). 고객사를 고르면 쓸 평가표가 옆에 자동으로 표시돼요.</td></tr>
@@ -560,6 +563,7 @@ details.help .step { font-weight:600; }
   <label class="row">감정 분석 <span class="checks" id="emoChecks"></span></label>
   <label class="row">기본 고객사 <select id="defaultClient"></select></label>
   <label class="row">기본 평가표 <span><select id="defaultRubric"></select> <span class="muted">고객사가 없거나 고객사에 평가표를 연결하지 않았을 때</span></span></label>
+  <label class="row">가명처리 <span><label class="switch"><input type="checkbox" id="pseudonymize"> 채점 AI에 보내기 전에 이름·번호 등을 가리기</label> <span class="muted">(시험 단계 · '금식' 같은 말을 이름으로 착각할 수 있어요)</span></span></label>
   <div class="bar"><span class="msg" id="setMsg"></span><button class="primary" onclick="saveSettings()">설정 저장</button></div>
 </section>
 
@@ -674,6 +678,7 @@ function renderJob() {
 async function load() {
   state = await api('/api/state');
   $('evalModel').value = state.settings.evalModel;
+  $('pseudonymize').checked = state.settings.pseudonymize !== false;
   $('evalModels').innerHTML = state.knownEvalModels.map((m) => '<option value="' + m + '">').join('');
   $('emoChecks').innerHTML = state.emotionModels.map((m) =>
     '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
@@ -734,7 +739,7 @@ async function newRubric() {
 async function saveSettings() {
   try {
     const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
-    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, defaultRubric: $('defaultRubric').value });
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, defaultRubric: $('defaultRubric').value, pseudonymize: $('pseudonymize').checked });
     state.settings = r.settings; flash('setMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('setMsg', e.message, false); }
 }

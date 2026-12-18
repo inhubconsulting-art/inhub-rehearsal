@@ -22,7 +22,9 @@
 #   - 평가표는 고객사마다 고를 수 있습니다(관리 페이지에서 고객사에 평가표 연결 → settings.json 의 clientRubrics).
 #     항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로, 새 평가표를 추가해도 코드는 안 고칩니다.
 #   - 감정 분석은 점수에 쓰지 않고, 리포트의 '감정 흐름 해설'(어떤 상담사 말에 감정이 바뀌었는지)에만 씁니다.
-#   - 대화 내용은 OpenAI 로 보내집니다(기존 앱 평가와 같음). 감정 분석은 노트북 안에서만 합니다.
+#   - 순서: DB 에서 대화 읽기 → 감정 분석(원문, 노트북 안) → 가명처리(pii/mask.py, 노트북 안) → OpenAI 채점.
+#     OpenAI 로는 가명처리한 대화만 보냅니다(설정 pseudonymize 를 끄면 원문). DB 의 대화 원문은 바꾸지 않습니다.
+#     가명처리는 아직 보완 전입니다(경계가 덜 가려지거나 '금식' 같은 말을 이름으로 착각할 수 있음).
 # =====================
 from __future__ import annotations
 
@@ -39,7 +41,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "emotion"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "pii"))
 import analyze as emo  # noqa: E402  (감정 분석 도구를 그대로 다시 씀)
+import mask as pii  # noqa: E402  (가명처리 시험 도구를 그대로 다시 씀)
 
 LOCAL = emo.ROOT / "pandora-local"
 # 쉬운 설명: 평가표 폴더. rubrics/<평가표 이름>/평가표.md (+ 짝 예시 예시.md). 예: rubrics/안산도시공사/평가표.md
@@ -59,6 +63,7 @@ DEFAULT_SETTINGS = {
     "defaultClient": "",  # 비어 있으면 공통 예시만
     "defaultRubric": "안산도시공사",  # 고객사가 없거나 고객사에 평가표가 연결되지 않았을 때 쓰는 평가표
     "clientRubrics": {},  # 고객사 → 평가표 이름 (예: {"안산도시공사": "안산도시공사"})
+    "pseudonymize": True,  # 채점 AI(OpenAI)로 보내기 전에 대화를 가명처리할지
 }
 
 
@@ -227,6 +232,32 @@ def scenario_block(sc: dict | None, end_reason: str | None) -> str:
 
 # 시나리오 필수 절차 (checklist 에 모두 포함)
 {steps}"""
+
+
+# ---------- 가명처리 ----------
+_pii_model = None
+
+
+def pseudonymize(conv: dict, settings: dict) -> dict:
+    """대화를 가명처리해 conv["sendLines"](OpenAI 로 보낼 대화)와 conv["pii"](무엇을 가렸는지)를 채움.
+    감정 분석이 끝난 뒤에 부릅니다. 설정에서 끄면 원문을 그대로 보냅니다."""
+    global _pii_model
+    if not settings.get("pseudonymize", True):
+        conv["sendLines"] = conv["lines"]
+        conv["pii"] = {"on": False, "count": 0, "items": []}
+        return conv
+    if _pii_model is None:
+        _pii_model = pii.PiiModel()
+    rows = pii.mask_conversation(_pii_model, conv["lines"])
+    conv["sendLines"] = [{**l, "content": r["masked"]} for l, r in zip(conv["lines"], rows)]
+    items = [
+        {"seq": r["seq"], "text": f["text"], "tag": f["tag"], "label": f["label"], "score": f["score"]}
+        for r in rows
+        for f in r["found"]
+        if f.get("tag")
+    ]
+    conv["pii"] = {"on": True, "count": len(items), "items": items}
+    return conv
 
 
 def transcript_block(lines: list[dict]) -> str:
@@ -402,7 +433,8 @@ def build_instructions(use_fewshot: bool, client_name: str | None, rubric: dict)
 
 def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, client_name: str | None, rubric: dict) -> dict:
     instructions = build_instructions(use_fewshot, client_name, rubric)
-    user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv['lines'])}"
+    # 쉬운 설명: 가명처리한 대화(sendLines)가 있으면 그걸 보냄 (원문은 노트북에만)
+    user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv.get('sendLines') or conv['lines'])}"
     started = time.time()
     res = client.responses.create(
         model=model,
@@ -421,6 +453,8 @@ def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fe
         "fewshot": use_fewshot,
         "client": client_name if (use_fewshot and client_fewshot_path(client_name)) else None,
         "seconds": round(time.time() - started, 1),
+        "pseudonymized": bool(conv.get("pii", {}).get("on")),
+        "piiCount": conv.get("pii", {}).get("count", 0),
         "input_tokens": getattr(u, "input_tokens", None),
         "cached_tokens": getattr(getattr(u, "input_tokens_details", None), "cached_tokens", None),
         "output_tokens": getattr(u, "output_tokens", None),
@@ -521,6 +555,16 @@ def full_report(ev: dict) -> str:
 </div>"""
 
 
+def pii_box(p: dict | None) -> str:
+    """노트북 리포트에만: 채점 AI로 보내기 전에 무엇을 가렸는지."""
+    if not p:
+        return ""
+    if not p["on"]:
+        return '<p class="muted">가명처리 꺼짐 — 채점 AI에 원문을 보냈어요.</p>'
+    li = "".join(f'<li>#{x["seq"]} "{esc(x["text"])}" → {esc(x["tag"])} <span class="muted">({x["score"]:.0%})</span></li>' for x in p["items"])
+    return f'<details class="more"><summary>가명처리 내역 ({p["count"]}곳 가리고 채점 AI에 보냄)</summary><ul>{li or "<li class=muted>가린 것 없음</li>"}</ul></details>'
+
+
 def render(models: emo.Models, results: list[dict], created: datetime, model: str, client_name: str | None = None) -> str:
     sections = []
     for r in results:
@@ -548,7 +592,8 @@ def render(models: emo.Models, results: list[dict], created: datetime, model: st
 <h3>감정이 크게 바뀐 지점</h3>{emo.tp_cards(models, er["turns"], tps)}
 <h3>평가 리포트 ({esc(main_label)})</h3>{full_report(main_ev)}
 {others}
-<details class="more"><summary>대화 전문 보기</summary>{tr}</details>
+{pii_box(r.get("pii"))}
+<details class="more"><summary>대화 전문 보기 (원문)</summary>{tr}</details>
 </section>"""
         )
     rb = results[0]["variants"][0][1]["rubric"]
@@ -825,6 +870,7 @@ def score_session(
         return None
     print(f"감정 분석: {conv['title']}", file=sys.stderr)
     er = emo.analyze_conversation(models, conv)
+    pseudonymize(conv, settings)  # 감정 분석(원문) 다음, OpenAI 로 보내기 전
     ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, client_name, rubric)
     result = web_result(ev, emotion_for_web(models, er), learner_seqs)
     if save:
@@ -832,9 +878,9 @@ def score_session(
     created = datetime.now(emo.KST)
     out = LOCAL / "reports" / created.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
-    payload = {"created": created.isoformat(), "model": model, "conversations": [{"id": conv["id"], "title": conv["title"], "evaluations": {"few-shot 있음": ev}}]}
+    payload = {"created": created.isoformat(), "model": model, "conversations": [{"id": conv["id"], "title": conv["title"], "pii": conv["pii"], "evaluations": {"few-shot 있음": ev}}]}
     (out / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    row = {"id": conv["id"], "title": conv["title"], "lines": conv["lines"], "emotion": er, "variants": [("few-shot 있음", ev)]}
+    row = {"id": conv["id"], "title": conv["title"], "lines": conv["lines"], "pii": conv["pii"], "emotion": er, "variants": [("few-shot 있음", ev)]}
     (out / "report.html").write_text(render(models, [row], created, model, client_name if client_fewshot_path(client_name) else None), encoding="utf-8")
     print(
         f"  - {conv['title']}: {ev['totalScore']}점 {ev['grade']} · 평가표 {rubric['name']} ({ev['meta']['seconds']}초)"
@@ -916,9 +962,10 @@ def main() -> None:
     for c in convs:
         print(f"감정 분석: {c['title']}", file=sys.stderr)
         er = emo.analyze_conversation(models, c)
+        pseudonymize(c, settings)  # 감정 분석(원문) 다음, OpenAI 로 보내기 전
         sc_text = scenario_block(load_scenario(c), c.get("end_reason"))
         emo_text = emotion_block(models, er)
-        results.append({"id": c.get("id"), "title": c["title"], "lines": c["lines"], "emotion": er, "variants": []})
+        results.append({"id": c.get("id"), "title": c["title"], "lines": c["lines"], "pii": c["pii"], "emotion": er, "variants": []})
         for fs in variants:
             jobs.append((len(results) - 1, fs, c, sc_text, emo_text))
 
@@ -938,7 +985,7 @@ def main() -> None:
         "created": created.isoformat(),
         "model": model,
         "conversations": [
-            {"id": r["id"], "title": r["title"], "evaluations": {label: ev for label, ev in r["variants"]}} for r in results
+            {"id": r["id"], "title": r["title"], "pii": r["pii"], "evaluations": {label: ev for label, ev in r["variants"]}} for r in results
         ],
     }
     (out / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
