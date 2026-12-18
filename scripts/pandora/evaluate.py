@@ -2,7 +2,7 @@
 # 무엇: 판도라 채점 시험 도구. 페르소나온 상담 대화를 받아
 #       ① 감정 분석(한국어 감정 모델, emotion/analyze.py 재사용) → ② 프롬프트 조립
 #       [평가표(rubric.md) + few-shot 예시(fewshot/common.md) + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
-#       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 8항목 점수 + 잘한 점·개선점 등 + 감정 그래프)를 만듭니다.
+#       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 항목 점수 + 잘한 점·개선점 등 + 감정 그래프·감정 해설)를 만듭니다.
 #       few-shot 효과를 보려고 '있음/없음' 두 가지로 채점해 나란히 비교할 수 있습니다.
 # 언제: 판도라 평가 품질을 시험할 때, 그리고 연습 상담을 채점해 웹 리포트에 올릴 때 노트북에서 실행합니다.
 #   사용법 (저장소 맨 위 폴더에서):
@@ -17,6 +17,8 @@
 #   - 평가표·few-shot 파일은 pandora-local/ (노트북 전용, GitHub 에 안 올라감)에서 읽습니다.
 #   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
 #   - 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
+#   - 평가표 항목은 아래 ITEMS·VOICE_ONLY 에도 적혀 있어 rubric.md 와 함께 바꿔야 합니다. (지금: 안산도시공사 평가표, 2026-12-18)
+#   - 감정 분석은 점수에 쓰지 않고, 리포트의 '감정 흐름 해설'(어떤 상담사 말에 감정이 바뀌었는지)에만 씁니다.
 #   - 대화 내용은 OpenAI 로 보내집니다(기존 앱 평가와 같음). 감정 분석은 노트북 안에서만 합니다.
 # =====================
 from __future__ import annotations
@@ -73,21 +75,23 @@ def save_settings(data: dict) -> dict:
     SETTINGS_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     return merged
 
-# 쉬운 설명: 글로 채점하는 평가표 8항목과 각 항목에서 고를 수 있는 점수 단계 (rubric.md 와 같아야 함)
+# 쉬운 설명: 글로 채점하는 평가표 7항목과 각 항목에서 고를 수 있는 점수 단계 (rubric.md 와 같아야 함)
+#   안산도시공사 평가표 (2026-12-18). 이전 평가표(인허브 11항목)는 pandora-local/rubrics/인허브.md 에 보관.
 ITEMS: list[tuple[str, list[int]]] = [
-    ("맞이인사", [5, 3, 1]),
-    ("응대용어", [5, 3, 1]),
-    ("상담태도", [15, 7, 1]),
-    ("경청태도", [10, 5, 1]),
-    ("업무 숙지도", [15, 10, 1]),
-    ("전달 및 설명능력", [10, 5, 1]),
-    ("끝인사", [10, 7, 4, 1]),
-    ("통화 만족도", [10, 7, 3]),
+    ("최초 인사", [10, 7, 4, 1]),
+    ("경청 태도", [10, 7, 4]),
+    ("설명 태도", [15, 12, 9, 6]),
+    ("응대 태도", [10, 7, 4, 1]),
+    ("정중 언어", [10, 7, 4]),
+    ("연결 응대", [10, 7, 4, 1]),
+    ("종료 인사", [15, 12, 9]),
 ]
 ITEM_NAMES = [n for n, _ in ITEMS]
 TEXT_MAX = sum(levels[0] for _, levels in ITEMS)  # 80
+# 쉬운 설명: '해당 없음'으로 빼고 환산할 수 있는 항목 (연결할 일이 없었거나, 마무리 인사를 할 기회가 없었던 경우)
+NA_ALLOWED = {"연결 응대", "종료 인사"}
 # 쉬운 설명: 대화 글로 판단할 수 없는 음성 전용 항목 (리포트에 '음성 분석 필요'로만 표시)
-VOICE_ONLY = [("수신신속성", 5), ("인사명료성", 5), ("음성표현", 10)]
+VOICE_ONLY = [("수신의 신속성", 5), ("발음의 정확성", 5), ("종료 시점", 10)]
 
 
 # ---------- 재료 읽기 ----------
@@ -167,7 +171,7 @@ def emotion_block(models: emo.Models, er: dict) -> str:
     return f"""# 고객 감정 분석 결과 (한국어 감정 분류 모델이 고객 발화마다 측정)
 읽는 법: 감정 온도 = 불만·분노 정도 − 긍정·안심 정도 (+1 화남 ~ 0 평범 ~ −1 누그러짐).
 주의: 이 모델은 감정의 '종류'는 잘 잡지만 '세기'는 잘 못 잽니다. 이미 화난 고객이 더 화난 경우는 온도가 더 오르지 않을 수 있습니다.
-감정 분석은 참고 증거입니다. 점수는 반드시 대화를 직접 읽고 평가표 기준으로 매기세요. 특히 '통화 만족도'와 '감정이 바뀐 계기' 판단에 활용하세요.
+감정 분석은 점수에 쓰지 않습니다. 점수는 반드시 대화를 직접 읽고 평가표 기준으로 매기세요. 감정 분석은 emotionReview(감정 흐름 요약)와 turningPointReasons(감정이 바뀐 이유) 작성에만 씁니다.
 {chr(10).join(rows)}
 감정이 크게 바뀐 지점:
 {chr(10).join(tp_rows) if tp_rows else '- (없음)'}"""
@@ -177,9 +181,11 @@ INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 �
 아래 평가표로 '상담사'의 응대를 채점하고 코칭 리포트를 씁니다. 목적은 코칭입니다. 구체적이고 따뜻하되 문제는 분명히 짚습니다.
 
 # 채점 규칙
-- itemScores: 평가표의 '글로 채점하는 8항목'을 모두, 평가표 순서대로 채점합니다. 음성 전용 항목은 채점하지 않습니다.
-- 각 항목 score 는 평가표의 점수 단계 중 하나만 씁니다(예: 맞이인사는 5, 3, 1 중 하나). 단계 사이 점수는 쓰지 않습니다.
-- applicable: 보통 true 입니다. '끝인사'만, 상담사가 마무리 인사를 할 기회 없이 대화가 끝난 경우 false 로 두고 score 는 0 으로 씁니다(평가표 7번 참고).
+- itemScores: 평가표의 '글로 채점하는 7항목'을 모두, 평가표 순서대로 채점합니다. 음성 전용 항목은 채점하지 않습니다.
+- 각 항목 score 는 평가표의 점수 단계 중 하나만 씁니다(예: 최초 인사는 10, 7, 4, 1 중 하나). 단계 사이 점수는 쓰지 않습니다.
+- applicable: 보통 true 입니다. 아래 두 경우만 false 로 두고 score 는 0 으로 씁니다.
+  · '연결 응대': 대화 중 다른 부서·담당자로 연결하거나 연결을 안내할 상황이 없었던 경우
+  · '종료 인사': 상담사가 마무리 인사를 할 기회 없이 대화가 끝난 경우
 - reason: 평가표의 어느 단계 기준에 해당하는지와 그 근거를 한두 문장으로 씁니다. 근거가 된 상담사 발화 번호를 evidenceSeqs 에 넣습니다.
 - 채점 예시(few-shot)가 주어지면 그 예시의 점수 감각에 맞춰 채점합니다. 예시 문장과 똑같지 않아도 비슷한 수준이면 같은 단계를 줍니다.
 - goodPoints 2~3개, improvements 2~3개: 반드시 '상담사' 발화의 seq 와 그 발화 원문 일부(quote)를 인용합니다. 고객 발화는 인용하지 않습니다.
@@ -188,8 +194,13 @@ INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 �
 - missedInfo: '반드시 안내해야 할 내용'과 '상담사가 알고 있는 사실·정책'에 비춰 빠뜨렸거나(missing) 틀리게(wrong) 안내한 내용.
   고객이 되묻지 않았다고 누락이 면제되지 않습니다(고객은 정답을 모름). 각 항목에 고객에게 생길 문제(impact)와 그대로 말할 안내 문장(howToSay). 없으면 빈 배열.
 - handoffReview: 연결·이관(또는 회신 약속)이 필요했는지(needed), 실제로 했는지(done), comment 에 한두 문장(필요 없었고 안 했으면 빈 문자열).
-- emotionReview: 감정 분석 결과와 대화를 함께 보고, 상담사의 어떤 말이 고객 감정을 누그러뜨리거나 악화시켰는지 두세 문장.
+- emotionReview: '감정 흐름 요약'. 고객 감정이 처음·중간·끝에 어떻게 변했는지 두세 문장으로 이야기하듯 씁니다.
+  (예: "처음엔 불만이 컸으나, 중반에 공감 표현 후 누그러졌고 마지막엔 안심한 상태로 끝났습니다.")
   감정 분석이 놓친 장면(이미 화난 고객이 더 화난 경우 등)이 대화에 보이면 그것도 짚습니다.
+- turningPointReasons: 감정 분석의 '감정이 크게 바뀐 지점'마다 하나씩, 고객 발화 번호(customerSeq)와 이유(reason).
+  reason 은 직전 상담사 말의 어떤 점(표현·태도·내용) 때문에 고객 감정이 나빠지거나 누그러졌는지 한두 문장.
+  (예: "대안 없이 '규정상 안 된다'고 거절해, 고객이 무시당했다고 느껴 불만이 커졌습니다.")
+  감정이 바뀐 지점이 없으면 빈 배열.
 - recommendation: 가장 보완이 필요한 평가표 항목 하나와 이유.
 - oneLineSummary: 한 문장 총평.
 - 모든 서술은 한국어로 씁니다. 대화가 짧아도 있는 발화 안에서 평가합니다."""
@@ -218,6 +229,7 @@ def output_schema() -> dict:
             },
             "handoffReview": obj({"needed": b, "done": b, "comment": s}),
             "emotionReview": s,
+            "turningPointReasons": {"type": "array", "items": obj({"customerSeq": i, "reason": s})},
             "recommendation": obj({"item": {"type": "string", "enum": ITEM_NAMES}, "reason": s}),
         }
     )
@@ -240,11 +252,12 @@ def postprocess(raw: dict, learner_seqs: set[int]) -> dict:
             warnings.append(f"{name}: 채점 누락")
             items.append({"item": name, "score": None, "max": levels[0], "reason": "(채점 누락)", "evidenceSeqs": [], "fixed": False})
             continue
-        if not x.get("applicable", True):
-            if name == "끝인사":
+        # 쉬운 설명: AI가 '해당 없음'을 applicable 대신 0점으로만 표시하는 경우가 있어, 해당 없음이 가능한 항목의 0점은 해당 없음으로 봄
+        if not x.get("applicable", True) or (name in NA_ALLOWED and x.get("score") == 0):
+            if name in NA_ALLOWED:
                 items.append({**x, "score": None, "max": levels[0], "fixed": False, "na": True})
                 continue
-            warnings.append(f"{name}: '해당 없음'은 끝인사만 가능해서 채점한 점수를 그대로 씀")
+            warnings.append(f"{name}: '해당 없음'은 {'·'.join(sorted(NA_ALLOWED))}만 가능해서 채점한 점수를 그대로 씀")
         score, fixed = x["score"], False
         if score not in levels:
             # 가까운 단계로 고침 (같으면 낮은 쪽)
@@ -254,7 +267,7 @@ def postprocess(raw: dict, learner_seqs: set[int]) -> dict:
         items.append({**x, "score": score, "max": levels[0], "fixed": fixed, "na": False})
     scored = [x for x in items if not x["na"] and x["score"] is not None]
     got = sum(x["score"] for x in scored)
-    text_max = sum(x["max"] for x in scored)  # 보통 80, 끝인사 '해당 없음'이면 70
+    text_max = sum(x["max"] for x in scored)  # 보통 80, '해당 없음' 항목이 있으면 그만큼 뺌
     total = round(got / text_max * 100) if text_max else 0
     for kind in ("goodPoints", "improvements"):
         for p in raw.get(kind, []):
@@ -351,11 +364,17 @@ def items_table(variants: list[tuple[str, dict]]) -> str:
         )
     total = "".join(
         f'<td><div class="sc">{ev["totalScore"]}점<span class="max"> · {ev["grade"]}등급 (100점 환산)</span></div>'
-        f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 20점{"과 끝인사(해당 없음)" if ev["textMax"] < TEXT_MAX else ""} 제외</div></td>'
+        f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 20점{na_note(ev)} 제외</div></td>'
         for _, ev in variants
     )
     rows.append(f'<tr class="sum"><th class="iname">총점</th>{total}</tr>')
     return f'<table class="items"><thead><tr><th>평가항목</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+
+
+def na_note(ev: dict) -> str:
+    """'해당 없음' 항목 이름 (예: "과 연결 응대(해당 없음)")."""
+    na = [x["item"] for x in ev["items"] if x.get("na")]
+    return f"과 {'·'.join(na)}(해당 없음)" if na else ""
 
 
 def full_report(ev: dict) -> str:
@@ -387,7 +406,8 @@ def full_report(ev: dict) -> str:
 <div><h4>⚠️ 빠뜨린·틀린 안내</h4><ul>{mi}</ul></div>
 </div>
 <div class="cols">
-<div><h4>🙂 감정 흐름으로 본 응대</h4><p>{esc(ev["emotionReview"])}</p></div>
+<div><h4>🙂 감정 흐름 요약</h4><p>{esc(ev["emotionReview"])}</p>
+<ul>{"".join(f'<li><b>고객 #{t["customerSeq"]}</b> {esc(t["reason"])}</li>' for t in ev.get("turningPointReasons", []))}</ul></div>
 <div><h4>🔁 연결·이관</h4><p>필요 {"있음" if h["needed"] else "없음"} · 진행 {"함" if h["done"] else "안 함"}{" · " + esc(h["comment"]) if h["comment"] else ""}</p>
 <h4>🎯 가장 보완할 항목</h4><p><b>{esc(ev["recommendation"]["item"])}</b> — {esc(ev["recommendation"]["reason"])}</p></div>
 </div>
@@ -454,7 +474,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 <style>{emo.report_css()}{extra_css}</style></head><body>
 <h1>판도라 평가 리포트 시험</h1>
 <p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 pandora-local/rubric.md · 채점 예시 pandora-local/fewshot/common.md{f" + clients/{esc(client_name)}.md" if client_name else ""}<br>
-평가표 11항목 중 글로 채점하는 8항목(80점)을 채점해 100점으로 환산합니다. 음성 전용 3항목(20점)은 '음성 분석 필요'로 둡니다. 끝인사가 '해당 없음'이면 70점 만점으로 환산합니다.<br>
+평가표 {len(ITEMS) + len(VOICE_ONLY)}항목 중 글로 채점하는 {len(ITEMS)}항목({TEXT_MAX}점)을 채점해 100점으로 환산합니다. 음성 전용 {len(VOICE_ONLY)}항목은 '음성 분석 필요'로 둡니다. {'·'.join(sorted(NA_ALLOWED))}이 '해당 없음'이면 그 배점을 빼고 환산합니다.<br>
 감정 그래프: 44감정·11감정 모델 평균, 회색 점선은 페르소나온 실습 중 감정(참고).</p>
 {"".join(sections)}
 </body></html>"""
@@ -462,7 +482,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 
 # ---------- 웹 리포트 연결 (DB 저장) ----------
 # 쉬운 설명: 웹 리포트 화면이 판도라 결과인지 알아보는 표시. 결과 모양을 바꾸면 숫자를 올립니다.
-PROMPT_VERSION = "pandora-1"
+PROMPT_VERSION = "pandora-2"  # 2: 안산도시공사 평가표 + 감정이 바뀐 이유(turningPoints[].reason)
 # 쉬운 설명: 판도라가 DB 에 저장해도 되는 차수 (개인 연습·관리자 미리보기). 실제 교육 차수는 기존 채점 그대로.
 PRACTICE_CLIENTS = ("__practice__", "__preview__")
 
@@ -601,17 +621,20 @@ def emotion_for_web(models: emo.Models, er: dict) -> dict:
 def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
     """판도라 채점 결과 → 웹 evaluations.result 모양.
     기존 화면(기록·강사 분석)이 깨지지 않게 기존 칸도 채우고, 판도라만의 내용은 'pandora' 칸에 넣습니다."""
-    tps = emotion["turningPoints"]
+    # 쉬운 설명: AI가 쓴 '감정이 바뀐 이유'를 감정 전환점 카드에 붙임 (고객 발화 번호로 짝지음)
+    why = {t["customerSeq"]: t["reason"] for t in ev.get("turningPointReasons", [])}
+    tps = [{**t, "reason": why.get(t["seq"], "")} for t in emotion["turningPoints"]]
+    emotion = {**emotion, "turningPoints": tps}
     return {
         "oneLineSummary": ev["oneLineSummary"],
         "grade": ev["grade"],
         "totalScore": ev["totalScore"],
-        "competencyScores": [],  # 기존 역량 6개 점수는 판도라에 없음 (평가표 11항목은 pandora.items)
+        "competencyScores": [],  # 기존 역량 6개 점수는 판도라에 없음 (평가표 항목 점수는 pandora.items)
         "goodPoints": [p for p in ev["goodPoints"] if p["messageSeq"] in learner_seqs],
         "improvements": [p for p in ev["improvements"] if p["messageSeq"] in learner_seqs],
         "checklist": ev["checklist"],
         "emotionTurningPoints": [
-            {"messageSeq": t["seq"], "direction": "up" if t["delta"] > 0 else "down", "note": f"감정 온도 {t['delta']:+.2f}"} for t in tps
+            {"messageSeq": t["seq"], "direction": "up" if t["delta"] > 0 else "down", "note": t["reason"] or f"감정 온도 {t['delta']:+.2f}"} for t in tps
         ],
         "missedInfo": ev["missedInfo"],
         "handoffReview": ev["handoffReview"],

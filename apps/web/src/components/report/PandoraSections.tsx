@@ -65,7 +65,7 @@ export function PandoraHeader({
           </div>
           <p className="text-lg font-semibold leading-snug">{res.oneLineSummary}</p>
           <p className="mt-1 text-xs text-slate-500">
-            평가표 11항목 중 대화 글로 채점하는 {pd.items.length}항목({pd.textMax}점)을 100점으로 환산했어요. 음성 전용{" "}
+            평가표 {pd.items.length + pd.voiceItems.length}항목 중 대화 글로 채점한 {pd.items.filter((x) => !x.na).length}항목({pd.textMax}점)을 100점으로 환산했어요. 음성 전용{" "}
             {pd.voiceItems.length}항목은 음성 분석 단계에서 채점합니다.
           </p>
           {!anonymize && staffView && <p className="mt-1 text-sm text-slate-500">수강생: {r.learnerName}</p>}
@@ -121,7 +121,7 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
                     <div className="text-xs">{v.max}점</div>
                   </td>
                   <td className="py-2 pr-3 text-xs">음성 분석 필요</td>
-                  <td className="py-2 text-xs">목소리·발음·수신 속도는 대화 글로 판단할 수 없어 다음 단계에서 채점합니다.</td>
+                  <td className="py-2 text-xs">목소리·발음·수신 속도·전화 끊는 시점은 대화 글로 판단할 수 없어 다음 단계에서 채점합니다.</td>
                 </tr>
               ))}
               <tr>
@@ -131,7 +131,11 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
                 </td>
                 <td className="py-2.5 text-xs text-slate-500">
                   100점 환산 {Math.round((pd.textScore / (pd.textMax || 1)) * 100)}점
-                  {pd.items.some((x) => x.na) && " · 끝인사는 해당 없음이라 빼고 환산"}
+                  {pd.items.some((x) => x.na) &&
+                    ` · ${pd.items
+                      .filter((x) => x.na)
+                      .map((x) => x.item)
+                      .join("·")}은(는) 해당 없음이라 빼고 환산`}
                 </td>
               </tr>
             </tbody>
@@ -146,6 +150,12 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
           번호는 감정이 크게 바뀐 지점이에요.
         </p>
         <PandoraTemperature turns={pd.emotion.turns} turningSeqs={tps.map((t) => t.seq)} />
+        {pd.emotionReview && (
+          <div className="mt-4 rounded-lg bg-slate-50 px-4 py-3 text-sm">
+            <p className="mb-1 text-xs font-semibold text-slate-500">감정 흐름 요약</p>
+            {pd.emotionReview}
+          </div>
+        )}
         {tps.length > 0 && (
           <div className="mt-4 grid gap-3 md:grid-cols-2">
             {tps.map((t, i) => {
@@ -164,15 +174,12 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
                   <p className="mt-1 text-sm text-slate-600">
                     <span className="text-xs text-slate-500">고객 #{t.seq}</span> {bySeq.get(t.seq)?.content ?? t.customerText}
                   </p>
+                  {t.reason && (
+                    <p className="mt-2 border-t border-slate-200/70 pt-2 text-sm font-medium text-slate-700">→ {t.reason}</p>
+                  )}
                 </div>
               );
             })}
-          </div>
-        )}
-        {pd.emotionReview && (
-          <div className="mt-4 rounded-lg bg-slate-50 px-4 py-3 text-sm">
-            <p className="mb-1 text-xs font-semibold text-slate-500">감정 흐름으로 본 응대</p>
-            {pd.emotionReview}
           </div>
         )}
       </Card>

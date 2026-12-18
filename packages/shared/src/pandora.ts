@@ -15,7 +15,7 @@ export interface PandoraItem {
   levels: number[];
   /** 해당 없음이거나 채점 누락이면 null */
   score: number | null;
-  /** 해당 없음 (끝인사를 할 기회 없이 대화가 끝난 경우) */
+  /** 해당 없음 (연결할 일이 없었거나, 마무리 인사를 할 기회 없이 대화가 끝난 경우) */
   na: boolean;
   /** AI가 단계에 없는 점수를 줘서 가까운 단계로 고친 경우 */
   fixed: boolean;
@@ -43,13 +43,15 @@ export interface PandoraTurningPoint {
   learnerSeq: number | null;
   learnerText: string | null;
   customerText: string;
+  /** 채점 AI가 쓴 '감정이 바뀐 이유' (직전 상담사 말의 어떤 점 때문인지). 2026-12-18 이전 결과에는 없음 */
+  reason?: string;
 }
 
 export interface PandoraBlock {
   version: number;
   items: PandoraItem[];
   voiceItems: { item: string; max: number }[];
-  /** 글로 채점한 원점수와 만점 (보통 80, 끝인사 해당 없음이면 70) */
+  /** 글로 채점한 원점수와 만점 (보통 80, '해당 없음' 항목이 있으면 그만큼 뺌) */
   textScore: number;
   textMax: number;
   emotionReview: string;
