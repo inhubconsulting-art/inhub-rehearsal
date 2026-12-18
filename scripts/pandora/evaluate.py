@@ -1,14 +1,16 @@
 # ===== 쉬운 설명 =====
 # 무엇: 판도라 채점 시험 도구. 페르소나온 상담 대화를 받아
 #       ① 감정 분석(한국어 감정 모델, emotion/analyze.py 재사용) → ② 프롬프트 조립
-#       [평가표(rubric.md) + few-shot 예시(fewshot/common.md) + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
+#       [평가표(rubrics/<평가표>/평가표.md) + 짝 예시(같은 폴더 예시.md) + 고객사 예시(fewshot/clients/<고객사>.md)
+#        + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
 #       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 항목 점수 + 잘한 점·개선점 등 + 감정 그래프·감정 해설)를 만듭니다.
 #       few-shot 효과를 보려고 '있음/없음' 두 가지로 채점해 나란히 비교할 수 있습니다.
 # 언제: 판도라 평가 품질을 시험할 때, 그리고 연습 상담을 채점해 웹 리포트에 올릴 때 노트북에서 실행합니다.
 #   사용법 (저장소 맨 위 폴더에서):
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3              # few-shot 있음/없음 비교
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --fewshot on # few-shot 있음만
-#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --client 안산도시공사  # 고객사별 예시 추가
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --client 안산도시공사  # 고객사 예시 + 그 고객사의 평가표
+#     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --recent 3 --rubric 인허브         # 평가표 직접 지정
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --session <상담 id>    # 상담 하나 채점 → 웹 리포트(DB)에 저장
 #     scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --watch               # 새로 끝난 연습 상담을 자동 채점 → DB 저장
 # 리뷰 포인트:
@@ -17,7 +19,8 @@
 #   - 평가표·few-shot 파일은 pandora-local/ (노트북 전용, GitHub 에 안 올라감)에서 읽습니다.
 #   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
 #   - 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
-#   - 평가표 항목은 아래 ITEMS·VOICE_ONLY 에도 적혀 있어 rubric.md 와 함께 바꿔야 합니다. (지금: 안산도시공사 평가표, 2026-12-18)
+#   - 평가표는 고객사마다 고를 수 있습니다(관리 페이지에서 고객사에 평가표 연결 → settings.json 의 clientRubrics).
+#     항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로, 새 평가표를 추가해도 코드는 안 고칩니다.
 #   - 감정 분석은 점수에 쓰지 않고, 리포트의 '감정 흐름 해설'(어떤 상담사 말에 감정이 바뀌었는지)에만 씁니다.
 #   - 대화 내용은 OpenAI 로 보내집니다(기존 앱 평가와 같음). 감정 분석은 노트북 안에서만 합니다.
 # =====================
@@ -39,8 +42,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "emotion"))
 import analyze as emo  # noqa: E402  (감정 분석 도구를 그대로 다시 씀)
 
 LOCAL = emo.ROOT / "pandora-local"
-RUBRIC_PATH = LOCAL / "rubric.md"
-FEWSHOT_PATH = LOCAL / "fewshot" / "common.md"
+# 쉬운 설명: 평가표 폴더. rubrics/<평가표 이름>/평가표.md (+ 짝 예시 예시.md). 예: rubrics/안산도시공사/평가표.md
+RUBRICS_DIR = LOCAL / "rubrics"
+RUBRIC_FILE = "평가표.md"
+EXAMPLES_FILE = "예시.md"
 # 쉬운 설명: 고객사별 채점 예시 폴더. --client 안산도시공사 → fewshot/clients/안산도시공사.md 를 공통 예시 뒤에 붙임
 CLIENTS_DIR = LOCAL / "fewshot" / "clients"
 # 쉬운 설명: 채점 모델 기본값. 판도라 관리 페이지(admin.py)의 설정 > .env 의 PANDORA_EVAL_MODEL > 이 값 순서로 정합니다.
@@ -52,6 +57,8 @@ DEFAULT_SETTINGS = {
     "evalModel": "",  # 비어 있으면 .env 또는 DEFAULT_MODEL
     "emotionModels": ["m44", "m11"],  # emotion/analyze.py 의 MODELS key
     "defaultClient": "",  # 비어 있으면 공통 예시만
+    "defaultRubric": "안산도시공사",  # 고객사가 없거나 고객사에 평가표가 연결되지 않았을 때 쓰는 평가표
+    "clientRubrics": {},  # 고객사 → 평가표 이름 (예: {"안산도시공사": "안산도시공사"})
 }
 
 
@@ -66,6 +73,8 @@ def load_settings() -> dict:
             print(f"※ 설정 파일을 읽지 못해 기본값을 씁니다: {e}", file=sys.stderr)
     valid = {m["key"] for m in emo.MODELS}
     data["emotionModels"] = [k for k in data.get("emotionModels") or [] if k in valid] or list(DEFAULT_SETTINGS["emotionModels"])
+    if not isinstance(data.get("clientRubrics"), dict):
+        data["clientRubrics"] = {}
     return data
 
 
@@ -75,23 +84,99 @@ def save_settings(data: dict) -> dict:
     SETTINGS_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     return merged
 
-# 쉬운 설명: 글로 채점하는 평가표 7항목과 각 항목에서 고를 수 있는 점수 단계 (rubric.md 와 같아야 함)
-#   안산도시공사 평가표 (2026-12-18). 이전 평가표(인허브 11항목)는 pandora-local/rubrics/인허브.md 에 보관.
-ITEMS: list[tuple[str, list[int]]] = [
-    ("최초 인사", [10, 7, 4, 1]),
-    ("경청 태도", [10, 7, 4]),
-    ("설명 태도", [15, 12, 9, 6]),
-    ("응대 태도", [10, 7, 4, 1]),
-    ("정중 언어", [10, 7, 4]),
-    ("연결 응대", [10, 7, 4, 1]),
-    ("종료 인사", [15, 12, 9]),
-]
-ITEM_NAMES = [n for n, _ in ITEMS]
-TEXT_MAX = sum(levels[0] for _, levels in ITEMS)  # 80
-# 쉬운 설명: '해당 없음'으로 빼고 환산할 수 있는 항목 (연결할 일이 없었거나, 마무리 인사를 할 기회가 없었던 경우)
-NA_ALLOWED = {"연결 응대", "종료 인사"}
-# 쉬운 설명: 대화 글로 판단할 수 없는 음성 전용 항목 (리포트에 '음성 분석 필요'로만 표시)
-VOICE_ONLY = [("수신의 신속성", 5), ("발음의 정확성", 5), ("종료 시점", 10)]
+# ---------- 평가표 ----------
+# 쉬운 설명: 평가표.md 맨 아래 '채점 항목 표'(```채점항목 … ```)를 읽어 항목·점수 단계를 정합니다.
+#   한 줄 = "글 또는 음성 | 항목 이름 | 점수 단계(큰 순서, / 구분) | 해당없음(선택)"
+ITEMS_BLOCK_RE = re.compile(r"```채점항목[ \t]*\n(.*?)```", re.S)
+
+
+def parse_items_block(text: str) -> tuple[dict, list[str], list[str]]:
+    """평가표 글 → ({items, na, voice}, 막아야 할 문제 목록, 경고 목록)."""
+    errors, warns = [], []
+    m = ITEMS_BLOCK_RE.search(text)
+    if not m:
+        return {}, ["평가표 맨 아래에 ```채점항목 … ``` 표가 없습니다."], []
+    items, na, voice, seen = [], [], [], set()
+    for no, line in enumerate(m.group(1).splitlines(), 1):
+        if not line.strip():
+            continue
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 3 or cols[0] not in ("글", "음성"):
+            errors.append(f"{no}번째 줄: '글 | 항목 이름 | 점수' 또는 '음성 | 항목 이름 | 점수' 모양이어야 합니다 → {line.strip()}")
+            continue
+        kind, name = cols[0], cols[1]
+        if not name:
+            errors.append(f"{no}번째 줄: 항목 이름이 비어 있습니다.")
+            continue
+        if name in seen:
+            errors.append(f"'{name}' 항목이 두 번 나옵니다.")
+            continue
+        seen.add(name)
+        try:
+            levels = [int(x) for x in cols[2].split("/") if x.strip()]
+        except ValueError:
+            errors.append(f"'{name}': 점수는 숫자를 /로 나눠 적어야 합니다 (예: 10/7/4/1) → {cols[2]}")
+            continue
+        if not levels or any(v < 1 for v in levels) or levels != sorted(set(levels), reverse=True):
+            errors.append(f"'{name}': 점수는 1 이상, 큰 점수부터 겹치지 않게 적어야 합니다 → {cols[2]}")
+            continue
+        extra = cols[3] if len(cols) > 3 else ""
+        if extra and extra != "해당없음":
+            errors.append(f"'{name}': 네 번째 칸에는 '해당없음'만 쓸 수 있습니다 → {extra}")
+            continue
+        if kind == "글":
+            items.append((name, levels))
+            if extra:
+                na.append(name)
+        else:
+            voice.append((name, levels[0]))
+    if not items and not errors:
+        errors.append("'글' 항목이 하나도 없습니다.")
+    total = sum(lv[0] for _, lv in items) + sum(mx for _, mx in voice)
+    if not errors and total != 100:
+        warns.append(f"만점 합계가 {total}점입니다(100점이 아님). 총점은 글 항목 기준으로 100점 환산되니 채점은 됩니다.")
+    return {"items": items, "na": na, "voice": voice}, errors, warns
+
+
+def list_rubrics() -> list[str]:
+    if not RUBRICS_DIR.exists():
+        return []
+    return sorted(d.name for d in RUBRICS_DIR.iterdir() if d.is_dir() and (d / RUBRIC_FILE).exists())
+
+
+def load_rubric(name: str) -> dict:
+    """평가표 이름 → {name, text, examples, items, na, voice, warnings}. 문제가 있으면 멈춤."""
+    path = RUBRICS_DIR / name / RUBRIC_FILE
+    if not name or not path.exists():
+        raise SystemExit(f"평가표 '{name}' 이(가) 없습니다. (찾은 평가표: {', '.join(list_rubrics()) or '없음'})")
+    text = read_local(path)
+    parsed, errors, warns = parse_items_block(text)
+    if errors:
+        raise SystemExit(f"평가표 '{name}' 의 채점 항목 표에 문제가 있습니다:\n- " + "\n- ".join(errors))
+    ex = RUBRICS_DIR / name / EXAMPLES_FILE
+    return {"name": name, "text": text, "examples": read_local(ex) if ex.exists() else None, **parsed, "warnings": warns}
+
+
+def resolve_rubric_name(client_name: str | None, settings: dict, override: str | None = None) -> str:
+    """쓸 평가표 고르기: 직접 지정(--rubric) > 고객사에 연결된 평가표 > 기본 평가표."""
+    if override:
+        return override
+    if client_name and settings["clientRubrics"].get(client_name):
+        return settings["clientRubrics"][client_name]
+    return settings["defaultRubric"] or DEFAULT_SETTINGS["defaultRubric"]
+
+
+def client_for_rubric(client_name: str | None, settings: dict, rubric: dict) -> str | None:
+    """고객사 예시는 그 고객사에 연결된 평가표 항목에 맞춰 쓴 것이라, 다른 평가표로 채점할 때는 빼고 알림."""
+    if client_name and resolve_rubric_name(client_name, settings) != rubric["name"]:
+        print(f"※ 고객사 '{client_name}' 의 예시는 다른 평가표용이라 빼고, 평가표 '{rubric['name']}' 예시만으로 채점합니다.", file=sys.stderr)
+        return None
+    return client_name
+
+
+def rubric_summary(rubric: dict) -> dict:
+    """채점 결과에 함께 남기는 평가표 요약 (리포트 표·웹 결과에 씀)."""
+    return {"name": rubric["name"], "items": rubric["items"], "na": rubric["na"], "voice": rubric["voice"]}
 
 
 # ---------- 재료 읽기 ----------
@@ -181,11 +266,9 @@ INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 �
 아래 평가표로 '상담사'의 응대를 채점하고 코칭 리포트를 씁니다. 목적은 코칭입니다. 구체적이고 따뜻하되 문제는 분명히 짚습니다.
 
 # 채점 규칙
-- itemScores: 평가표의 '글로 채점하는 7항목'을 모두, 평가표 순서대로 채점합니다. 음성 전용 항목은 채점하지 않습니다.
-- 각 항목 score 는 평가표의 점수 단계 중 하나만 씁니다(예: 최초 인사는 10, 7, 4, 1 중 하나). 단계 사이 점수는 쓰지 않습니다.
-- applicable: 보통 true 입니다. 아래 두 경우만 false 로 두고 score 는 0 으로 씁니다.
-  · '연결 응대': 대화 중 다른 부서·담당자로 연결하거나 연결을 안내할 상황이 없었던 경우
-  · '종료 인사': 상담사가 마무리 인사를 할 기회 없이 대화가 끝난 경우
+- itemScores: 평가표 맨 아래 '채점 항목 표'의 '글' 항목 «N»개를 모두, 표 순서대로 채점합니다. '음성' 항목은 채점하지 않습니다.
+- 각 항목 score 는 채점 항목 표의 점수 단계 중 하나만 씁니다(예: «EX»). 단계 사이 점수는 쓰지 않습니다.
+«NA»
 - reason: 평가표의 어느 단계 기준에 해당하는지와 그 근거를 한두 문장으로 씁니다. 근거가 된 상담사 발화 번호를 evidenceSeqs 에 넣습니다.
 - 채점 예시(few-shot)가 주어지면 그 예시의 점수 감각에 맞춰 채점합니다. 예시 문장과 똑같지 않아도 비슷한 수준이면 같은 단계를 줍니다.
 - goodPoints 2~3개, improvements 2~3개: 반드시 '상담사' 발화의 seq 와 그 발화 원문 일부(quote)를 인용합니다. 고객 발화는 인용하지 않습니다.
@@ -206,7 +289,24 @@ INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 �
 - 모든 서술은 한국어로 씁니다. 대화가 짧아도 있는 발화 안에서 평가합니다."""
 
 
-def output_schema() -> dict:
+def instructions_for(rubric: dict) -> str:
+    """채점 규칙 글에 고른 평가표의 항목 수·예시·해당 없음 규칙을 채워 넣음."""
+    first, levels = rubric["items"][0]
+    na = (
+        "- applicable: 보통 true 입니다. 채점 항목 표에서 '해당없음'이 붙은 항목("
+        + ", ".join(f"'{n}'" for n in rubric["na"])
+        + ")만, 평가표에 적힌 '해당 없음' 상황이면 false 로 두고 score 는 0 으로 씁니다."
+        if rubric["na"]
+        else "- applicable: 항상 true 로 둡니다."
+    )
+    return (
+        INSTRUCTIONS.replace("«N»", str(len(rubric["items"])))
+        .replace("«EX»", f"'{first}' 항목은 {', '.join(map(str, levels))} 중 하나")
+        .replace("«NA»", na)
+    )
+
+
+def output_schema(item_names: list[str]) -> dict:
     def obj(props: dict) -> dict:
         return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
 
@@ -216,7 +316,7 @@ def output_schema() -> dict:
             "itemScores": {
                 "type": "array",
                 "items": obj(
-                    {"item": {"type": "string", "enum": ITEM_NAMES}, "applicable": b, "score": i, "reason": s, "evidenceSeqs": {"type": "array", "items": i}}
+                    {"item": {"type": "string", "enum": item_names}, "applicable": b, "score": i, "reason": s, "evidenceSeqs": {"type": "array", "items": i}}
                 ),
             },
             "oneLineSummary": s,
@@ -230,7 +330,7 @@ def output_schema() -> dict:
             "handoffReview": obj({"needed": b, "done": b, "comment": s}),
             "emotionReview": s,
             "turningPointReasons": {"type": "array", "items": obj({"customerSeq": i, "reason": s})},
-            "recommendation": obj({"item": {"type": "string", "enum": ITEM_NAMES}, "reason": s}),
+            "recommendation": obj({"item": {"type": "string", "enum": item_names}, "reason": s}),
         }
     )
 
@@ -241,23 +341,24 @@ def grade_from_score(score: int) -> str:
     return "S" if score >= 90 else "A" if score >= 80 else "B" if score >= 70 else "C" if score >= 60 else "D"
 
 
-def postprocess(raw: dict, learner_seqs: set[int]) -> dict:
+def postprocess(raw: dict, learner_seqs: set[int], rubric: dict) -> dict:
     """점수 단계 검사·환산, 인용 발화 검사."""
     warnings = []
     by_item = {x["item"]: x for x in raw.get("itemScores", [])}
     items = []
-    for name, levels in ITEMS:
+    na_allowed = set(rubric["na"])
+    for name, levels in rubric["items"]:
         x = by_item.get(name)
         if not x:
             warnings.append(f"{name}: 채점 누락")
             items.append({"item": name, "score": None, "max": levels[0], "reason": "(채점 누락)", "evidenceSeqs": [], "fixed": False})
             continue
         # 쉬운 설명: AI가 '해당 없음'을 applicable 대신 0점으로만 표시하는 경우가 있어, 해당 없음이 가능한 항목의 0점은 해당 없음으로 봄
-        if not x.get("applicable", True) or (name in NA_ALLOWED and x.get("score") == 0):
-            if name in NA_ALLOWED:
+        if not x.get("applicable", True) or (name in na_allowed and x.get("score") == 0):
+            if name in na_allowed:
                 items.append({**x, "score": None, "max": levels[0], "fixed": False, "na": True})
                 continue
-            warnings.append(f"{name}: '해당 없음'은 {'·'.join(sorted(NA_ALLOWED))}만 가능해서 채점한 점수를 그대로 씀")
+            warnings.append(f"{name}: '해당 없음'이 붙지 않은 항목이라 채점한 점수를 그대로 씀")
         score, fixed = x["score"], False
         if score not in levels:
             # 가까운 단계로 고침 (같으면 낮은 쪽)
@@ -284,11 +385,12 @@ def client_fewshot_path(client_name: str | None) -> Path | None:
     return path if path.exists() else None
 
 
-def build_instructions(use_fewshot: bool, client_name: str | None) -> str:
-    """AI에게 주는 고정 부분: 채점 규칙 + 평가표 + (공통 예시 + 고객사별 예시). 매번 같아서 캐싱 할인을 받기 쉬움."""
-    text = INSTRUCTIONS + "\n\n" + read_local(RUBRIC_PATH)
+def build_instructions(use_fewshot: bool, client_name: str | None, rubric: dict) -> str:
+    """AI에게 주는 고정 부분: 채점 규칙 + 평가표 + (평가표 짝 예시 + 고객사별 예시). 매번 같아서 캐싱 할인을 받기 쉬움."""
+    text = instructions_for(rubric) + "\n\n" + rubric["text"]
     if use_fewshot:
-        text += "\n\n# 채점 예시 (few-shot) · 공통\n" + read_local(FEWSHOT_PATH)
+        if rubric["examples"]:
+            text += "\n\n# 채점 예시 (few-shot) · 평가표 공통\n" + rubric["examples"]
         path = client_fewshot_path(client_name)
         if path:
             text += (
@@ -298,22 +400,24 @@ def build_instructions(use_fewshot: bool, client_name: str | None) -> str:
     return text
 
 
-def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, client_name: str | None = None) -> dict:
-    instructions = build_instructions(use_fewshot, client_name)
+def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, client_name: str | None, rubric: dict) -> dict:
+    instructions = build_instructions(use_fewshot, client_name, rubric)
     user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv['lines'])}"
     started = time.time()
     res = client.responses.create(
         model=model,
         instructions=instructions,
         input=user_input,
-        text={"format": {"type": "json_schema", "name": "pandora_evaluation", "schema": output_schema(), "strict": True}},
+        text={"format": {"type": "json_schema", "name": "pandora_evaluation", "schema": output_schema([n for n, _ in rubric["items"]]), "strict": True}},
     )
     raw = json.loads(res.output_text)
     learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
-    out = postprocess(raw, learner_seqs)
+    out = postprocess(raw, learner_seqs, rubric)
+    out["rubric"] = rubric_summary(rubric)
     u = res.usage
     out["meta"] = {
         "model": model,
+        "rubric": rubric["name"],
         "fewshot": use_fewshot,
         "client": client_name if (use_fewshot and client_fewshot_path(client_name)) else None,
         "seconds": round(time.time() - started, 1),
@@ -346,8 +450,10 @@ def score_cell(x: dict | None, other: dict | None) -> str:
 
 def items_table(variants: list[tuple[str, dict]]) -> str:
     head = "".join(f"<th>{esc(label)}</th>" for label, _ in variants)
+    rubric = variants[0][1]["rubric"]
+    voice_total = sum(mx for _, mx in rubric["voice"])
     rows = []
-    for name, levels in ITEMS:
+    for name, levels in rubric["items"]:
         cells = []
         for k, (_, ev) in enumerate(variants):
             x = next(i for i in ev["items"] if i["item"] == name)
@@ -356,7 +462,7 @@ def items_table(variants: list[tuple[str, dict]]) -> str:
                 other = next(i for i in variants[1 - k][1]["items"] if i["item"] == name)
             cells.append(score_cell(x, other))
         rows.append(f'<tr><th class="iname">{esc(name)}<div class="muted">{levels[0]}점 · 단계 {"/".join(map(str, levels))}</div></th>{"".join(cells)}</tr>')
-    for name, mx in VOICE_ONLY:
+    for name, mx in rubric["voice"]:
         rows.append(
             f'<tr class="voice"><th class="iname">{esc(name)}<div class="muted">{mx}점</div></th>'
             + "".join('<td class="muted">음성 분석 필요 (다음 단계)</td>' for _ in variants)
@@ -364,7 +470,7 @@ def items_table(variants: list[tuple[str, dict]]) -> str:
         )
     total = "".join(
         f'<td><div class="sc">{ev["totalScore"]}점<span class="max"> · {ev["grade"]}등급 (100점 환산)</span></div>'
-        f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 20점{na_note(ev)} 제외</div></td>'
+        f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 {voice_total}점{na_note(ev)} 제외</div></td>'
         for _, ev in variants
     )
     rows.append(f'<tr class="sum"><th class="iname">총점</th>{total}</tr>')
@@ -445,6 +551,9 @@ def render(models: emo.Models, results: list[dict], created: datetime, model: st
 <details class="more"><summary>대화 전문 보기</summary>{tr}</details>
 </section>"""
         )
+    rb = results[0]["variants"][0][1]["rubric"]
+    text_max = sum(lv[0] for _, lv in rb["items"])
+    na_line = f" {'·'.join(rb['na'])}이(가) '해당 없음'이면 그 배점을 빼고 환산합니다." if rb["na"] else ""
     extra_css = """
 .badges { display:flex; gap:12px; flex-wrap:wrap; margin:8px 0; }
 .badge-box { border:1px solid var(--line); border-radius:10px; padding:10px 16px; min-width:180px; }
@@ -473,8 +582,8 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 <title>판도라 평가 리포트 시험</title>
 <style>{emo.report_css()}{extra_css}</style></head><body>
 <h1>판도라 평가 리포트 시험</h1>
-<p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 pandora-local/rubric.md · 채점 예시 pandora-local/fewshot/common.md{f" + clients/{esc(client_name)}.md" if client_name else ""}<br>
-평가표 {len(ITEMS) + len(VOICE_ONLY)}항목 중 글로 채점하는 {len(ITEMS)}항목({TEXT_MAX}점)을 채점해 100점으로 환산합니다. 음성 전용 {len(VOICE_ONLY)}항목은 '음성 분석 필요'로 둡니다. {'·'.join(sorted(NA_ALLOWED))}이 '해당 없음'이면 그 배점을 빼고 환산합니다.<br>
+<p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 <b>{esc(rb["name"])}</b> (pandora-local/rubrics/{esc(rb["name"])}/) · 고객사 예시 {f"fewshot/clients/{esc(client_name)}.md" if client_name else "없음"}<br>
+평가표 {len(rb["items"]) + len(rb["voice"])}항목 중 글로 채점하는 {len(rb["items"])}항목({text_max}점)을 채점해 100점으로 환산합니다. 음성 전용 {len(rb["voice"])}항목은 '음성 분석 필요'로 둡니다.{na_line}<br>
 감정 그래프: 44감정·11감정 모델 평균, 회색 점선은 페르소나온 실습 중 감정(참고).</p>
 {"".join(sections)}
 </body></html>"""
@@ -482,7 +591,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 
 # ---------- 웹 리포트 연결 (DB 저장) ----------
 # 쉬운 설명: 웹 리포트 화면이 판도라 결과인지 알아보는 표시. 결과 모양을 바꾸면 숫자를 올립니다.
-PROMPT_VERSION = "pandora-2"  # 2: 안산도시공사 평가표 + 감정이 바뀐 이유(turningPoints[].reason)
+PROMPT_VERSION = "pandora-3"  # 2: 감정이 바뀐 이유(turningPoints[].reason) · 3: 고객사별 평가표(meta.rubric)
 # 쉬운 설명: 판도라가 DB 에 저장해도 되는 차수 (개인 연습·관리자 미리보기). 실제 교육 차수는 기존 채점 그대로.
 PRACTICE_CLIENTS = ("__practice__", "__preview__")
 
@@ -645,7 +754,7 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
                 {
                     "item": x["item"],
                     "max": x["max"],
-                    "levels": dict(ITEMS)[x["item"]],
+                    "levels": dict(ev["rubric"]["items"])[x["item"]],
                     "score": x.get("score"),
                     "na": bool(x.get("na")),
                     "fixed": bool(x.get("fixed")),
@@ -654,7 +763,7 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
                 }
                 for x in ev["items"]
             ],
-            "voiceItems": [{"item": n, "max": m} for n, m in VOICE_ONLY],
+            "voiceItems": [{"item": n, "max": m} for n, m in ev["rubric"]["voice"]],
             "textScore": ev["textScore"],
             "textMax": ev["textMax"],
             "emotionReview": ev["emotionReview"],
@@ -697,11 +806,15 @@ def openai_client():
     return OpenAI(api_key=key)
 
 
-def score_session(models: emo.Models, client, session_id: str, arg_model: str | None = None, save: bool = True) -> dict | None:
-    """상담 하나: 감정 분석 → 채점(few-shot 있음, 설정의 기본 고객사) → DB 저장 → 노트북에도 리포트 파일."""
+def score_session(
+    models: emo.Models, client, session_id: str, arg_model: str | None = None, save: bool = True, arg_rubric: str | None = None
+) -> dict | None:
+    """상담 하나: 감정 분석 → 채점(few-shot 있음, 설정의 기본 고객사와 그 평가표) → DB 저장 → 노트북에도 리포트 파일."""
     settings = load_settings()
     model = resolve_model(arg_model, settings)
     client_name = settings["defaultClient"] or None
+    rubric = load_rubric(resolve_rubric_name(client_name, settings, arg_rubric))
+    client_name = client_for_rubric(client_name, settings, rubric)
     conv = load_session(session_id)
     learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
     if not learner_seqs:
@@ -712,7 +825,7 @@ def score_session(models: emo.Models, client, session_id: str, arg_model: str | 
         return None
     print(f"감정 분석: {conv['title']}", file=sys.stderr)
     er = emo.analyze_conversation(models, conv)
-    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, client_name)
+    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, client_name, rubric)
     result = web_result(ev, emotion_for_web(models, er), learner_seqs)
     if save:
         save_to_db(session_id, result, model)
@@ -724,7 +837,7 @@ def score_session(models: emo.Models, client, session_id: str, arg_model: str | 
     row = {"id": conv["id"], "title": conv["title"], "lines": conv["lines"], "emotion": er, "variants": [("few-shot 있음", ev)]}
     (out / "report.html").write_text(render(models, [row], created, model, client_name if client_fewshot_path(client_name) else None), encoding="utf-8")
     print(
-        f"  - {conv['title']}: {ev['totalScore']}점 {ev['grade']} ({ev['meta']['seconds']}초)"
+        f"  - {conv['title']}: {ev['totalScore']}점 {ev['grade']} · 평가표 {rubric['name']} ({ev['meta']['seconds']}초)"
         + (" → 웹 리포트에 저장" if save else " (저장 안 함)"),
         file=sys.stderr,
     )
@@ -765,8 +878,9 @@ def main() -> None:
     ap.add_argument("--recent", type=int, help="DB의 최근 텍스트 연습 대화 N개")
     ap.add_argument("--file", help="대화 JSON 파일: [{seq, role, content}] 또는 {title, lines}")
     ap.add_argument("--fewshot", choices=["both", "on", "off"], default="both", help="few-shot 예시: 있음/없음 비교(both), 있음만(on), 없음만(off)")
-    ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 공통 예시와 함께 넣음). 없으면 설정의 기본 고객사")
+    ap.add_argument("--client", help="고객사 이름 (fewshot/clients/<이름>.md 를 평가표 예시와 함께 넣고, 고객사에 연결된 평가표를 씀). 없으면 설정의 기본 고객사")
     ap.add_argument("--model", help="채점 모델 (없으면 설정 → .env → 기본값)")
+    ap.add_argument("--rubric", help="평가표 이름 (rubrics/<이름>/평가표.md). 없으면 고객사에 연결된 평가표 → 기본 평가표")
     ap.add_argument("--session", help="상담 id 하나를 채점해 웹 리포트(DB)에 저장 (개인 연습·미리보기만, 설정의 기본 고객사 사용)")
     ap.add_argument("--no-save", action="store_true", help="--session 과 함께: DB 에 저장하지 않고 노트북 리포트만")
     ap.add_argument("--watch", action="store_true", help="새로 끝난 연습 상담을 자동으로 채점해 DB 에 저장 (Ctrl+C 로 멈춤)")
@@ -775,7 +889,7 @@ def main() -> None:
     if args.watch:
         return watch()
     if args.session:
-        score_session(emo.Models(settings["emotionModels"]), openai_client(), args.session.strip(), args.model, save=not args.no_save)
+        score_session(emo.Models(settings["emotionModels"]), openai_client(), args.session.strip(), args.model, save=not args.no_save, arg_rubric=args.rubric)
         return
     if args.client is None:
         args.client = settings["defaultClient"] or None
@@ -784,6 +898,10 @@ def main() -> None:
         return
 
     model = resolve_model(args.model, settings)
+    rubric = load_rubric(resolve_rubric_name(args.client, settings, args.rubric))
+    args.client = client_for_rubric(args.client, settings, rubric)
+    for w in rubric["warnings"]:
+        print(f"※ 평가표 {rubric['name']}: {w}", file=sys.stderr)
     client = openai_client()
 
     convs = emo.load_file(args.file) if args.file else emo.load_recent(args.recent)
@@ -791,7 +909,7 @@ def main() -> None:
         raise SystemExit("채점할 대화가 없습니다.")
     variants = {"both": [True, False], "on": [True], "off": [False]}[args.fewshot]
     if args.client and not client_fewshot_path(args.client):
-        print(f"※ {CLIENTS_DIR / (args.client + '.md')} 파일이 없어 공통 예시만으로 채점합니다.", file=sys.stderr)
+        print(f"※ {CLIENTS_DIR / (args.client + '.md')} 파일이 없어 평가표 예시만으로 채점합니다.", file=sys.stderr)
 
     models = emo.Models(settings["emotionModels"])
     jobs, results = [], []
@@ -804,9 +922,9 @@ def main() -> None:
         for fs in variants:
             jobs.append((len(results) - 1, fs, c, sc_text, emo_text))
 
-    print(f"채점 중… ({len(jobs)}건, 모델 {model})", file=sys.stderr)
+    print(f"채점 중… ({len(jobs)}건, 모델 {model}, 평가표 {rubric['name']})", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [(i, fs, pool.submit(evaluate, client, model, c, s, e, fs, args.client)) for i, fs, c, s, e in jobs]
+        futures = [(i, fs, pool.submit(evaluate, client, model, c, s, e, fs, args.client, rubric)) for i, fs, c, s, e in jobs]
         for i, fs, f in futures:
             ev = f.result()
             label = "few-shot 있음" if fs else "few-shot 없음"

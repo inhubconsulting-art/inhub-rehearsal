@@ -61,7 +61,8 @@ export interface PandoraBlock {
     turns: PandoraEmotionTurn[];
     turningPoints: PandoraTurningPoint[];
   };
-  meta: { model?: string; client?: string | null; seconds?: number };
+  /** rubric: 채점에 쓴 평가표 이름 (예: "안산도시공사"). 2026-12-18 이전 결과에는 없음 */
+  meta: { model?: string; client?: string | null; rubric?: string; seconds?: number };
   warnings: string[];
 }
 

@@ -1,7 +1,7 @@
 # ===== 쉬운 설명 =====
 # 무엇: 판도라 관리 페이지(노트북용). 브라우저에서
-#       ① 채점 모델·감정 분석 모델·기본 고객사를 고르고 ② 고객사별 few-shot 예시를 보고 고치고
-#       ③ 버튼으로 채점(evaluate.py)을 돌려 리포트를 열 수 있습니다.
+#       ① 채점 모델·감정 분석 모델·기본 고객사·기본 평가표를 고르고 ② 고객사별 평가표 연결·few-shot 예시를 보고 고치고
+#       ③ 평가표(항목·점수 단계·짝 예시)를 보고 고치거나 새로 만들고 ④ 버튼으로 채점(evaluate.py)을 돌려 리포트를 열 수 있습니다.
 #       ⑤ 연습 상담을 채점해 웹 리포트 화면(DB)에 올립니다. '자동 채점'을 켜 두면 새로 끝난 연습 상담을 알아서 채점합니다.
 # 언제: 판도라 설정을 바꾸거나 채점을 시험할 때. 실행 (저장소 맨 위 폴더에서):
 #       scripts/pandora/.venv/bin/python scripts/pandora/admin.py
@@ -9,8 +9,9 @@
 # 리뷰 포인트:
 #   - 이 노트북에서만 열립니다(127.0.0.1). 로그인이 없으므로 외부에 열지 마세요.
 #   - 설정은 pandora-local/settings.json, 고객사 예시는 pandora-local/fewshot/clients/<이름>.md 에 저장합니다.
-#     공통 예시(common.md)와 평가표(rubric.md)도 고칠 수 있고, 저장할 때마다 이전 내용을 pandora-local/backups/ 에 남깁니다.
-#     평가표의 항목 이름·점수 단계는 evaluate.py 의 ITEMS 에도 적혀 있어 함께 바꿔야 합니다(화면에 안내).
+#     평가표는 pandora-local/rubrics/<이름>/평가표.md + 예시.md. 저장할 때마다 이전 내용을 pandora-local/backups/ 에 남깁니다.
+#     평가표의 항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로 코드는 안 고쳐도 됩니다(저장할 때 표를 검사).
+#     고객사 ↔ 평가표 연결은 settings.json 의 clientRubrics 에 저장합니다.
 #   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
 # =====================
 from __future__ import annotations
@@ -31,8 +32,8 @@ import evaluate as ev  # noqa: E402  (설정 읽기/쓰기·경로를 채점 도
 
 HOST, PORT = "127.0.0.1", 8765
 REPORTS_DIR = ev.LOCAL / "reports"
-# 쉬운 설명: 화면에서 고칠 수 있는 공통 문서 (저장 전 이전 내용을 BACKUP_DIR 에 자동 백업)
-DOCS = {"common": ev.FEWSHOT_PATH, "rubric": ev.RUBRIC_PATH}
+# 쉬운 설명: 평가표 폴더 안에서 화면으로 고칠 수 있는 두 파일 (저장 전 이전 내용을 BACKUP_DIR 에 자동 백업)
+RUBRIC_PARTS = {"rubric": ev.RUBRIC_FILE, "examples": ev.EXAMPLES_FILE}
 BACKUP_DIR = ev.LOCAL / "backups"
 PYTHON = sys.executable
 EVALUATE = Path(__file__).resolve().parent / "evaluate.py"
@@ -137,6 +138,21 @@ def list_clients() -> list[str]:
     return sorted(p.stem for p in ev.CLIENTS_DIR.glob("*.md") if not p.name.startswith("_"))
 
 
+def backup(path: Path, label: str) -> Path | None:
+    """저장 전에 이전 내용을 backups/ 에 남김."""
+    if not path.exists():
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    out = BACKUP_DIR / f"{label}-{datetime.now():%Y%m%d-%H%M%S}.md"
+    out.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    return out
+
+
+def save_settings_keep(**changes) -> dict:
+    """설정 일부만 바꿔 저장 (나머지 칸은 그대로)."""
+    return ev.save_settings({**ev.load_settings(), **changes})
+
+
 def list_reports() -> list[dict]:
     if not REPORTS_DIR.exists():
         return []
@@ -190,6 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                     "knownEvalModels": KNOWN_EVAL_MODELS,
                     "emotionModels": [{"key": m["key"], "short": m["short"], "about": m["about"]} for m in ev.emo.MODELS],
                     "clients": list_clients(),
+                    "rubrics": ev.list_rubrics(),
                     "reports": list_reports(),
                     "job": job,
                     "watcher": {"running": watcher_running(), "log": watcher["log"][-60:]},
@@ -206,13 +223,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "고객사 이름이 올바르지 않습니다."}, 400)
             path = ev.CLIENTS_DIR / f"{name}.md"
             exists = path.exists()
-            return self.send_json({"name": name, "exists": exists, "content": path.read_text(encoding="utf-8") if exists else CLIENT_TEMPLATE.format(name=name)})
-        if u.path == "/api/doc":
-            name = (q.get("name") or [""])[0]
-            path = DOCS.get(name)
-            if not path:
-                return self.send_json({"error": "없는 문서"}, 404)
-            return self.send_json({"content": path.read_text(encoding="utf-8") if path.exists() else "(파일 없음)"})
+            settings = ev.load_settings()
+            return self.send_json(
+                {
+                    "name": name,
+                    "exists": exists,
+                    "content": path.read_text(encoding="utf-8") if exists else CLIENT_TEMPLATE.format(name=name),
+                    "rubric": settings["clientRubrics"].get(name, ""),
+                }
+            )
+        if u.path == "/api/rubric":
+            name, part = (q.get("name") or [""])[0], (q.get("part") or ["rubric"])[0]
+            if name not in ev.list_rubrics() or part not in RUBRIC_PARTS:
+                return self.send_json({"error": "없는 평가표"}, 404)
+            path = ev.RUBRICS_DIR / name / RUBRIC_PARTS[part]
+            content = path.read_text(encoding="utf-8") if path.exists() else ""
+            used_by = [c for c, r in ev.load_settings()["clientRubrics"].items() if r == name]
+            return self.send_json({"name": name, "part": part, "content": content, "usedBy": used_by})
         m = re.match(r"^/reports/([0-9\-]+)/report\.html$", u.path)
         if m:
             path = REPORTS_DIR / m.group(1) / "report.html"
@@ -241,7 +268,10 @@ class Handler(BaseHTTPRequestHandler):
             client = str(body.get("defaultClient", "")).strip()
             if client and client not in list_clients():
                 return self.send_json({"error": "없는 고객사입니다."}, 400)
-            saved = ev.save_settings({"evalModel": model, "emotionModels": emo_keys, "defaultClient": client})
+            rubric = str(body.get("defaultRubric", "")).strip()
+            if rubric not in ev.list_rubrics():
+                return self.send_json({"error": "기본 평가표를 골라 주세요."}, 400)
+            saved = save_settings_keep(evalModel=model, emotionModels=emo_keys, defaultClient=client, defaultRubric=rubric)
             return self.send_json({"ok": True, "settings": saved})
 
         if u.path == "/api/client":
@@ -249,26 +279,55 @@ class Handler(BaseHTTPRequestHandler):
             if not NAME_RE.match(name):
                 return self.send_json({"error": "고객사 이름은 한글·영문·숫자·띄어쓰기·-·_ 로 40자 이내여야 합니다."}, 400)
             content = str(body.get("content", ""))
+            rubric = str(body.get("rubric", "")).strip()
+            if rubric and rubric not in ev.list_rubrics():
+                return self.send_json({"error": "없는 평가표입니다."}, 400)
             ev.CLIENTS_DIR.mkdir(parents=True, exist_ok=True)
             (ev.CLIENTS_DIR / f"{name}.md").write_text(content, encoding="utf-8")
-            return self.send_json({"ok": True, "clients": list_clients()})
+            # 쉬운 설명: 고객사 ↔ 평가표 연결 저장 (비우면 연결을 지워 기본 평가표를 씀)
+            links = dict(ev.load_settings()["clientRubrics"])
+            if rubric:
+                links[name] = rubric
+            else:
+                links.pop(name, None)
+            saved = save_settings_keep(clientRubrics=links)
+            return self.send_json({"ok": True, "clients": list_clients(), "settings": saved})
 
-        if u.path == "/api/doc":
-            # 쉬운 설명: 공통 예시·평가표 저장. 저장 전에 이전 내용을 backups/ 에 남겨 되돌릴 수 있게 함
-            name = str(body.get("name", ""))
-            path = DOCS.get(name)
-            if not path:
-                return self.send_json({"error": "없는 문서"}, 404)
+        if u.path == "/api/rubric":
+            # 쉬운 설명: 평가표·짝 예시 저장. 평가표는 '채점 항목 표'를 검사해 틀리면 저장하지 않음. 저장 전 이전 내용 백업
+            name, part = str(body.get("name", "")), str(body.get("part", ""))
+            if name not in ev.list_rubrics() or part not in RUBRIC_PARTS:
+                return self.send_json({"error": "없는 평가표"}, 404)
             content = str(body.get("content", ""))
-            if not content.strip():
+            if part == "rubric" and not content.strip():
                 return self.send_json({"error": "빈 내용은 저장할 수 없습니다."}, 400)
-            backup = None
-            if path.exists():
-                BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-                backup = BACKUP_DIR / f"{path.stem}-{datetime.now():%Y%m%d-%H%M%S}.md"
-                backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+            warnings = []
+            if part == "rubric":
+                _, errors, warnings = ev.parse_items_block(content)
+                if errors:
+                    return self.send_json({"error": "채점 항목 표를 확인해 주세요: " + " / ".join(errors)}, 400)
+            path = ev.RUBRICS_DIR / name / RUBRIC_PARTS[part]
+            saved_backup = backup(path, f"{name}-{path.stem}")
             path.write_text(content, encoding="utf-8")
-            return self.send_json({"ok": True, "backup": str(backup.relative_to(ev.LOCAL)) if backup else None})
+            return self.send_json(
+                {"ok": True, "warnings": warnings, "backup": str(saved_backup.relative_to(ev.LOCAL)) if saved_backup else None}
+            )
+
+        if u.path == "/api/rubric-new":
+            # 쉬운 설명: 새 평가표 = 기존 평가표 폴더를 복사해서 시작 (항목 표 모양을 그대로 따라 고치면 됨)
+            name, src = str(body.get("name", "")).strip(), str(body.get("from", "")).strip()
+            if not NAME_RE.match(name):
+                return self.send_json({"error": "평가표 이름은 한글·영문·숫자·띄어쓰기·-·_ 로 40자 이내여야 합니다."}, 400)
+            if name in ev.list_rubrics():
+                return self.send_json({"error": "같은 이름의 평가표가 이미 있습니다."}, 400)
+            if src not in ev.list_rubrics():
+                return self.send_json({"error": "복사할 평가표를 골라 주세요."}, 400)
+            dest = ev.RUBRICS_DIR / name
+            dest.mkdir(parents=True)
+            for f in RUBRIC_PARTS.values():
+                if (ev.RUBRICS_DIR / src / f).exists():
+                    (dest / f).write_text((ev.RUBRICS_DIR / src / f).read_text(encoding="utf-8"), encoding="utf-8")
+            return self.send_json({"ok": True, "rubrics": ev.list_rubrics()})
 
         if u.path == "/api/run":
             with job_lock:
@@ -362,7 +421,7 @@ label.switch { font-size:14px; cursor:pointer; }
     <label class="switch"><input type="checkbox" id="watchToggle" onchange="toggleWatch()"> <b>자동 채점</b></label>
     <span class="msg" id="watchMsg"></span>
   </div>
-  <div class="muted">켜 두면 10초마다 새로 끝난 연습 상담을 찾아 채점하고 웹 리포트 화면에 올려요(상담 1개에 약 20~40초). 이 페이지를 끄면 자동 채점도 꺼져요. 채점 모델·고객사는 아래 ①의 저장된 설정을 써요.</div>
+  <div class="muted">켜 두면 10초마다 새로 끝난 연습 상담을 찾아 채점하고 웹 리포트 화면에 올려요(상담 1개에 약 20~40초). 이 페이지를 끄면 자동 채점도 꺼져요. 채점 모델·고객사는 아래 ①의 저장된 설정을, 평가표는 그 고객사에 연결된 평가표를 써요.</div>
   <pre class="log" id="watchLog" hidden></pre>
   <table class="sess"><thead><tr><th>시작</th><th>시나리오</th><th>방식</th><th>상태</th><th>웹 리포트</th><th></th></tr></thead><tbody id="sessRows"><tr><td colspan="6" class="muted">불러오는 중…</td></tr></tbody></table>
   <div class="bar"><span class="msg" id="sessMsg"></span><button onclick="loadSessions()">목록 새로고침</button></div>
@@ -377,15 +436,17 @@ label.switch { font-size:14px; cursor:pointer; }
   </label>
   <label class="row">감정 분석 <span class="checks" id="emoChecks"></span></label>
   <label class="row">기본 고객사 <select id="defaultClient"></select></label>
+  <label class="row">기본 평가표 <span><select id="defaultRubric"></select> <span class="muted">고객사가 없거나 고객사에 평가표를 연결하지 않았을 때</span></span></label>
   <div class="bar"><span class="msg" id="setMsg"></span><button class="primary" onclick="saveSettings()">설정 저장</button></div>
 </section>
 
 <section>
-  <h2>② 고객사 few-shot</h2>
+  <h2>② 고객사 <span class="muted">(평가표 연결 · 고객사 추가 예시)</span></h2>
   <div class="split">
     <div class="list"><div id="clientList"></div><button onclick="newClient()">+ 새 고객사</button></div>
     <div>
       <div class="muted" id="clientTitle">왼쪽에서 고객사를 고르거나 새로 만드세요.</div>
+      <label class="row">이 고객사의 평가표 <span><select id="clientRubric" disabled></select> <span class="muted">이 고객사로 채점하면 자동으로 이 평가표를 써요</span></span></label>
       <textarea id="clientText" disabled></textarea>
       <div class="bar"><span class="msg" id="clientMsg"></span>
         <button onclick="reloadClient()" id="revertBtn" disabled>되돌리기</button>
@@ -395,22 +456,28 @@ label.switch { font-size:14px; cursor:pointer; }
 </section>
 
 <section>
-  <h2>③ 공통 예시 · 평가표 <span class="muted">(모든 고객사에 들어가는 기준)</span></h2>
-  <div class="tabs"><button id="tab-common" onclick="openDoc('common')">공통 예시 (common.md)</button><button id="tab-rubric" onclick="openDoc('rubric')">평가표 (rubric.md)</button></div>
-  <div class="warn" id="rubricWarn" hidden>⚠️ 평가표의 <b>항목 이름</b>이나 <b>점수 단계</b>(예: 5/3/1점)를 바꾸면 채점 도구 코드(evaluate.py)도 함께 바꿔야 해요. 바꾸기 전에 Claude에게 알려 주세요. 기준 문장이나 '글 기준 판단'은 자유롭게 고쳐도 돼요.</div>
-  <textarea id="docText" disabled></textarea>
-  <div class="bar"><span class="msg" id="docMsg"></span>
-    <button onclick="openDoc(currentDoc)" id="docRevert" disabled>되돌리기</button>
-    <button class="primary" onclick="saveDoc()" id="docSave" disabled>저장</button></div>
-  <div class="muted">저장할 때마다 이전 내용이 pandora-local/backups/ 에 자동으로 남아요.</div>
+  <h2>③ 평가표 <span class="muted">(평가표마다 짝 예시가 함께 있어요)</span></h2>
+  <div class="split">
+    <div class="list"><div id="rubricList"></div><button onclick="newRubric()">+ 새 평가표</button></div>
+    <div>
+      <div class="muted" id="rubricTitle">왼쪽에서 평가표를 고르세요.</div>
+      <div class="tabs"><button id="tab-rubric" onclick="openRubric(currentRubric, 'rubric')">평가표</button><button id="tab-examples" onclick="openRubric(currentRubric, 'examples')">짝 예시 (few-shot)</button></div>
+      <div class="warn" id="rubricWarn" hidden>💡 맨 아래 <b>채점 항목 표</b>(```채점항목 … ```)가 실제 채점 항목·점수 단계예요. 항목 이름이나 점수를 바꾸면 이 표도 같이 고치세요. 저장할 때 표가 틀렸으면 알려 드리고 저장하지 않아요. 짝 예시의 항목 이름도 표와 맞춰 주세요.</div>
+      <textarea id="docText" disabled></textarea>
+      <div class="bar"><span class="msg" id="docMsg"></span>
+        <button onclick="openRubric(currentRubric, currentPart)" id="docRevert" disabled>되돌리기</button>
+        <button class="primary" onclick="saveRubric()" id="docSave" disabled>저장</button></div>
+      <div class="muted">저장할 때마다 이전 내용이 pandora-local/backups/ 에 자동으로 남아요.</div>
+    </div>
+  </div>
 </section>
 
 <section>
   <h2>④ 채점 실행</h2>
   <label class="row">대화 <select id="runRecent"><option value="1">최근 연습 대화 1개</option><option value="3" selected>최근 연습 대화 3개</option><option value="5">최근 연습 대화 5개</option></select></label>
-  <label class="row">고객사 <select id="runClient"></select></label>
+  <label class="row">고객사 <span><select id="runClient" onchange="showRunRubric()"></select> <span class="muted" id="runRubric"></span></span></label>
   <label class="row">few-shot <select id="runFewshot"><option value="on">있음</option><option value="both">있음 / 없음 비교</option><option value="off">없음</option></select></label>
-  <div class="muted">채점 모델·감정 분석은 위 ①의 저장된 설정을 씁니다. 대화 1개당 약 10~15초 걸려요.</div>
+  <div class="muted">채점 모델·감정 분석은 위 ①의 저장된 설정을, 평가표는 고객사에 연결된 평가표(없으면 기본 평가표)를 씁니다. 대화 1개당 약 10~15초 걸려요.</div>
   <div class="bar"><span class="msg" id="runMsg"></span><button class="primary" id="runBtn" onclick="run()">▶ 채점하기</button></div>
   <pre class="log" id="log" hidden></pre>
   <div class="muted">지난 리포트</div><ul class="reports" id="reports"></ul>
@@ -432,15 +499,34 @@ function fillClientSelect(sel, value, emptyLabel) {
   for (const c of state.clients) { const op = document.createElement('option'); op.value = c; op.textContent = c; sel.appendChild(op); }
   sel.value = value || '';
 }
+function rubricOf(client) { return (client && state.settings.clientRubrics[client]) || state.settings.defaultRubric; }
+function fillRubricSelect(sel, value, emptyLabel) {
+  sel.innerHTML = '';
+  if (emptyLabel) { const o = document.createElement('option'); o.value = ''; o.textContent = emptyLabel; sel.appendChild(o); }
+  for (const r of state.rubrics) { const op = document.createElement('option'); op.value = r; op.textContent = r; sel.appendChild(op); }
+  sel.value = value || '';
+}
+function showRunRubric() { $('runRubric').textContent = '→ 평가표: ' + rubricOf($('runClient').value) + ' (자동)'; }
+function renderRubrics() {
+  const box = $('rubricList'); box.innerHTML = '';
+  for (const r of state.rubrics) {
+    const b = document.createElement('button'); b.textContent = r; if (r === currentRubric) b.className = 'on';
+    b.onclick = () => openRubric(r, 'rubric'); box.appendChild(b);
+  }
+  fillRubricSelect($('defaultRubric'), state.settings.defaultRubric);
+  fillRubricSelect($('clientRubric'), $('clientRubric').value, '(기본 평가표 사용)');
+}
 function renderClients() {
   const box = $('clientList'); box.innerHTML = '';
   if (!state.clients.length) box.innerHTML = '<div class="muted" style="margin-bottom:8px">아직 없어요</div>';
   for (const c of state.clients) {
     const b = document.createElement('button'); b.textContent = c; if (c === currentClient) b.className = 'on';
+    const sub = document.createElement('div'); sub.className = 'muted'; sub.textContent = '평가표: ' + rubricOf(c); b.appendChild(sub);
     b.onclick = () => openClient(c); box.appendChild(b);
   }
-  fillClientSelect($('defaultClient'), state.settings.defaultClient, '(없음 · 공통 예시만)');
-  fillClientSelect($('runClient'), $('runClient').value || state.settings.defaultClient, '(없음 · 공통 예시만)');
+  fillClientSelect($('defaultClient'), state.settings.defaultClient, '(없음 · 평가표 예시만)');
+  fillClientSelect($('runClient'), $('runClient').value || state.settings.defaultClient, '(없음 · 평가표 예시만)');
+  showRunRubric();
 }
 function renderReports() {
   const ul = $('reports'); ul.innerHTML = '';
@@ -466,37 +552,51 @@ async function load() {
   $('evalModels').innerHTML = state.knownEvalModels.map((m) => '<option value="' + m + '">').join('');
   $('emoChecks').innerHTML = state.emotionModels.map((m) =>
     '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
-  renderClients(); renderReports(); renderJob();
+  renderRubrics(); renderClients(); renderReports(); renderJob();
   if (state.job.running) startPolling();
 }
-let currentDoc = null;
-async function openDoc(name) {
+let currentRubric = null, currentPart = 'rubric';
+async function openRubric(name, part) {
+  if (!name) return;
   try {
-    const r = await api('/api/doc?name=' + name);
-    currentDoc = name; $('docText').value = r.content; $('docText').disabled = false;
+    const r = await api('/api/rubric?name=' + encodeURIComponent(name) + '&part=' + part);
+    currentRubric = name; currentPart = part; $('docText').value = r.content; $('docText').disabled = false;
     $('docSave').disabled = false; $('docRevert').disabled = false;
-    $('rubricWarn').hidden = name !== 'rubric';
-    $('tab-common').className = name === 'common' ? 'on' : ''; $('tab-rubric').className = name === 'rubric' ? 'on' : '';
-    flash('docMsg', '', true);
+    $('rubricWarn').hidden = false;
+    $('tab-rubric').className = part === 'rubric' ? 'on' : ''; $('tab-examples').className = part === 'examples' ? 'on' : '';
+    $('rubricTitle').textContent = name + ' · ' + (part === 'rubric' ? '평가표.md' : '예시.md') + ' · 쓰는 고객사: ' + (r.usedBy.length ? r.usedBy.join(', ') : '없음') + (state.settings.defaultRubric === name ? ' (기본 평가표)' : '');
+    flash('docMsg', '', true); renderRubrics();
   } catch (e) { flash('docMsg', e.message, false); }
 }
-async function saveDoc() {
+async function saveRubric() {
   try {
-    const r = await api('/api/doc', { name: currentDoc, content: $('docText').value });
-    flash('docMsg', '저장했어요' + (r.backup ? ' · 이전 내용 백업: ' + r.backup : ''), true);
+    const r = await api('/api/rubric', { name: currentRubric, part: currentPart, content: $('docText').value });
+    flash('docMsg', '저장했어요' + (r.warnings.length ? ' · 참고: ' + r.warnings.join(' ') : '') + (r.backup ? ' · 이전 내용 백업: ' + r.backup : ''), true);
+  } catch (e) { flash('docMsg', e.message, false); }
+}
+async function newRubric() {
+  const name = prompt('새 평가표 이름 (예: ○○공단)');
+  if (!name) return;
+  const from = prompt('어느 평가표를 복사해서 시작할까요? (' + state.rubrics.join(', ') + ')', currentRubric || state.settings.defaultRubric);
+  if (!from) return;
+  try {
+    const r = await api('/api/rubric-new', { name: name.trim(), from: from.trim() });
+    state.rubrics = r.rubrics; renderRubrics(); openRubric(name.trim(), 'rubric');
+    flash('docMsg', '만들었어요 · 평가표 내용과 맨 아래 채점 항목 표를 이 기관 것으로 고쳐 주세요', true);
   } catch (e) { flash('docMsg', e.message, false); }
 }
 async function saveSettings() {
   try {
     const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
-    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value });
-    state.settings = r.settings; flash('setMsg', '저장했어요', true);
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, defaultRubric: $('defaultRubric').value });
+    state.settings = r.settings; flash('setMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('setMsg', e.message, false); }
 }
 async function openClient(name) {
   try {
     const r = await api('/api/client?name=' + encodeURIComponent(name));
     currentClient = name; $('clientText').value = r.content; $('clientText').disabled = false;
+    $('clientRubric').disabled = false; $('clientRubric').value = r.rubric || '';
     $('saveClientBtn').disabled = false; $('revertBtn').disabled = false;
     $('clientTitle').textContent = name + '.md' + (r.exists ? '' : ' (새 파일 · 저장 전)');
     flash('clientMsg', '', true); renderClients();
@@ -509,8 +609,8 @@ function newClient() {
 }
 async function saveClient() {
   try {
-    const r = await api('/api/client', { name: currentClient, content: $('clientText').value });
-    state.clients = r.clients; $('clientTitle').textContent = currentClient + '.md';
+    const r = await api('/api/client', { name: currentClient, content: $('clientText').value, rubric: $('clientRubric').value });
+    state.clients = r.clients; state.settings = r.settings; $('clientTitle').textContent = currentClient + '.md';
     flash('clientMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('clientMsg', e.message, false); }
 }

@@ -62,6 +62,7 @@ export function PandoraHeader({
             {r.session.end_reason && <Badge>{END_REASON_LABELS[r.session.end_reason as EndReason] ?? r.session.end_reason}</Badge>}
             {duration != null && <Badge>{Math.floor(duration / 60)}분 {duration % 60}초</Badge>}
             <Badge tone="violet">판도라 평가표 채점</Badge>
+            {pd.meta.rubric && <Badge tone="violet">평가표: {pd.meta.rubric}</Badge>}
           </div>
           <p className="text-lg font-semibold leading-snug">{res.oneLineSummary}</p>
           <p className="mt-1 text-xs text-slate-500">
