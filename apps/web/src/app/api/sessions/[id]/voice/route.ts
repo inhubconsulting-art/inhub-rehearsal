@@ -9,7 +9,7 @@
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, buildEmotionDirective, turnDetectionFor } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective, speechModelFor, turnDetectionFor } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
@@ -55,7 +55,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     // 쉬운 설명: 음성 통화 설정: 사용할 모델, AI 고객 지시문, 한국어 자막(전사), 목소리.
     const sessionConfig = {
       type: "realtime",
-      model: serverEnv.realtimeModel,
+      // 쉬운 설명: 시나리오에서 고른 발화 모델. 고르지 않았거나 목록에 없는 값이면 서버 기본값(환경변수).
+      model: speechModelFor(content.voice.model) ?? serverEnv.realtimeModel,
       instructions,
       audio: {
         input: {
