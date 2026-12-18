@@ -231,7 +231,7 @@ class SidebandSession {
       const lines = (await getMessages(this.session.id)).map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
       const { state, usage } = await classifyCustomerState(this.content, lines, this.emotion);
       // 쉬운 설명: 감정 단계가 바뀌었으면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동)을 알려 줍니다.
-      if (state.emotion !== this.emotion) this.sendSystem(buildEmotionDirective(state.emotion));
+      if (state.emotion !== this.emotion) this.sendSystem(buildEmotionDirective(state.emotion, { voice: true }));
       this.emotion = state.emotion;
       await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
       await addUsage(this.session.id, usage);
