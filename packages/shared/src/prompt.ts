@@ -14,7 +14,7 @@ import { RAGE_QUIT_MIN_LEARNER_TURNS } from "./flow";
 
 /** 프롬프트 구조가 바뀌면 올린다. 평가 결과와 함께 저장되어 비교·회귀 테스트에 쓰인다. */
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
-export const PROMPT_VERSION = "2026-12-18.1";
+export const PROMPT_VERSION = "2026-12-18.2";
 
 export interface TranscriptLine {
   seq: number;
@@ -133,7 +133,7 @@ ${bullets(c.dynamics.calmWhen)}
 ${bullets(c.dynamics.resolveWhen)}
 ## 화가 나서 끊는 조건
 ${bullets(c.dynamics.hangupWhen)}
-${c.voice.toneInstruction && mode === "voice" ? `\n## 목소리 톤\n${c.voice.toneInstruction}` : ""}
+${c.voice.toneInstruction && mode === "voice" ? `\n## 목소리 톤 (기본)\n${c.voice.toneInstruction}\n이 톤은 이 사람의 타고난 목소리와 평소 말투입니다. 감정 단계가 바뀌면 위 '감정은 목소리로도 연기합니다'의 단계별 목소리가 이 톤보다 우선합니다. 평소 밝고 차분한 사람도 화가 나면 목소리가 굳고 커집니다.` : ""}
 
 # 시작
 상담원이 먼저 인사하면 다음 내용으로 용건을 꺼내세요: "${p.openingLine}"
