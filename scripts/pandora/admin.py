@@ -12,12 +12,15 @@
 #     평가표는 pandora-local/rubrics/<이름>/평가표.md + 예시.md. 저장할 때마다 이전 내용을 pandora-local/backups/ 에 남깁니다.
 #     평가표의 항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로 코드는 안 고쳐도 됩니다(저장할 때 표를 검사).
 #     고객사 ↔ 평가표 연결은 settings.json 의 clientRubrics 에 저장합니다.
+#   - 삭제는 완전히 지우지 않고 pandora-local/backups/삭제됨/ 으로 옮깁니다(되살리려면 그 폴더에서 다시 옮기면 됨).
+#     고객사가 쓰고 있거나 기본 평가표인 평가표는 삭제를 막습니다.
 #   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
 # =====================
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -146,6 +149,15 @@ def backup(path: Path, label: str) -> Path | None:
     out = BACKUP_DIR / f"{label}-{datetime.now():%Y%m%d-%H%M%S}.md"
     out.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     return out
+
+
+def move_to_trash(path: Path, label: str) -> Path:
+    """삭제 = backups/삭제됨/ 으로 옮기기 (실수해도 되살릴 수 있게)."""
+    trash = BACKUP_DIR / "삭제됨"
+    trash.mkdir(parents=True, exist_ok=True)
+    dest = trash / f"{label}-{datetime.now():%Y%m%d-%H%M%S}{path.suffix}"
+    shutil.move(str(path), str(dest))
+    return dest
 
 
 def save_settings_keep(**changes) -> dict:
@@ -329,6 +341,42 @@ class Handler(BaseHTTPRequestHandler):
                     (dest / f).write_text((ev.RUBRICS_DIR / src / f).read_text(encoding="utf-8"), encoding="utf-8")
             return self.send_json({"ok": True, "rubrics": ev.list_rubrics()})
 
+        if u.path == "/api/rubric-delete":
+            # 쉬운 설명: 평가표 삭제. 고객사가 쓰고 있거나 기본 평가표면 막음. 지우면 backups/삭제됨/ 으로 옮김
+            name = str(body.get("name", "")).strip()
+            rubrics = ev.list_rubrics()
+            if name not in rubrics:
+                return self.send_json({"error": "없는 평가표입니다."}, 404)
+            settings = ev.load_settings()
+            used_by = [c for c, r in settings["clientRubrics"].items() if r == name]
+            if used_by:
+                return self.send_json({"error": f"{', '.join(used_by)} 고객사가 이 평가표를 쓰고 있어요. ② 고객사에서 평가표 연결을 먼저 바꿔 주세요."}, 400)
+            if settings["defaultRubric"] == name:
+                return self.send_json({"error": "기본 평가표라서 지울 수 없어요. ① 모델 설정에서 기본 평가표를 먼저 바꿔 주세요."}, 400)
+            if len(rubrics) <= 1:
+                return self.send_json({"error": "평가표가 하나뿐이라 지울 수 없어요."}, 400)
+            dest = move_to_trash(ev.RUBRICS_DIR / name, f"평가표-{name}")
+            return self.send_json({"ok": True, "rubrics": ev.list_rubrics(), "movedTo": str(dest.relative_to(ev.LOCAL))})
+
+        if u.path == "/api/client-delete":
+            # 쉬운 설명: 고객사 삭제. 고객사 예시 파일을 backups/삭제됨/ 으로 옮기고, 평가표 연결·기본 고객사 설정도 정리
+            name = str(body.get("name", "")).strip()
+            if not NAME_RE.match(name):
+                return self.send_json({"error": "고객사 이름이 올바르지 않습니다."}, 400)
+            path = ev.CLIENTS_DIR / f"{name}.md"
+            settings = ev.load_settings()
+            if not path.exists() and name not in settings["clientRubrics"]:
+                return self.send_json({"error": "없는 고객사입니다."}, 404)
+            dest = move_to_trash(path, f"고객사-{name}") if path.exists() else None
+            links = {c: r for c, r in settings["clientRubrics"].items() if c != name}
+            changes = {"clientRubrics": links}
+            if settings["defaultClient"] == name:
+                changes["defaultClient"] = ""
+            saved = save_settings_keep(**changes)
+            return self.send_json(
+                {"ok": True, "clients": list_clients(), "settings": saved, "movedTo": str(dest.relative_to(ev.LOCAL)) if dest else None}
+            )
+
         if u.path == "/api/run":
             with job_lock:
                 if job["running"]:
@@ -388,6 +436,7 @@ input[type=text], select, textarea { font:inherit; color:inherit; background:var
 input[type=text], select { max-width:320px; width:100%; }
 textarea { width:100%; min-height:420px; font-family:ui-monospace,Menlo,monospace; font-size:13px; line-height:1.55; }
 button { font:inherit; font-size:14px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); padding:6px 14px; cursor:pointer; }
+button.danger { color:var(--err); border-color:var(--err); }
 button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
 button:disabled { opacity:.5; cursor:default; }
 .muted { color:var(--muted); font-size:13px; }
@@ -410,10 +459,84 @@ table.sess th { color:var(--muted); font-weight:500; }
 .tag { display:inline-block; font-size:12px; border-radius:6px; padding:1px 8px; border:1px solid var(--line); }
 .tag.pd { border-color:var(--acc); color:var(--acc); font-weight:600; }
 label.switch { font-size:14px; cursor:pointer; }
+details.help { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 20px; }
+details.help > summary { font-size:15px; font-weight:600; cursor:pointer; }
+details.help h3 { font-size:14px; margin:18px 0 6px; }
+details.help p, details.help li, details.help td, details.help th { font-size:13.5px; }
+details.help ol, details.help ul { padding-left:20px; margin:4px 0; }
+details.help li { margin-bottom:4px; }
+details.help table { border-collapse:collapse; width:100%; margin:6px 0; }
+details.help th, details.help td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+details.help th { color:var(--muted); font-weight:500; }
+details.help code, details.help pre { font-family:ui-monospace,Menlo,monospace; font-size:12.5px; }
+details.help pre { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:6px 0; white-space:pre; overflow:auto; }
+details.help .step { font-weight:600; }
 .warn { font-size:13px; border:1px solid #f2a600; background:rgba(242,166,0,.12); border-radius:8px; padding:8px 12px; margin-bottom:8px; }
 </style></head><body>
 <header><h1>판도라 관리</h1><span class="muted">이 노트북에서만 열리는 페이지예요 · 설정은 pandora-local/ 에 저장</span></header>
 <main>
+
+<details class="help" id="help">
+  <summary>📖 사용법 · 새 고객사 추가하는 법</summary>
+
+  <h3>이 페이지는 무엇인가요?</h3>
+  <p>판도라(상담 채점 엔진)의 설정을 바꾸고 채점을 시험하는 곳이에요. 이 노트북에서만 열리고, 설정·평가표·예시는 <code>pandora-local/</code> 폴더에 저장돼요(GitHub에는 안 올라가요).</p>
+
+  <h3>칸별 사용법</h3>
+  <table>
+    <tr><th style="width:150px">칸</th><th>할 수 있는 것</th></tr>
+    <tr><td>▶ 연습 상담 → 웹 리포트</td><td><b>자동 채점</b>을 켜 두면 새로 끝난 연습 상담을 알아서 채점해 웹 리포트 화면에 올려요. 목록의 <b>판도라 채점 / 다시 채점</b> 버튼으로 상담 하나만 채점할 수도 있어요. 이 페이지를 끄면 자동 채점도 꺼져요.</td></tr>
+    <tr><td>① 모델 설정</td><td><b>채점 모델</b>, <b>감정 분석 모델</b>, <b>기본 고객사</b>(자동 채점에 쓰는 고객사), <b>기본 평가표</b>(고객사가 없거나 고객사에 평가표를 연결하지 않았을 때)를 고르고 <b>설정 저장</b>.</td></tr>
+    <tr><td>② 고객사</td><td>고객사마다 <b>이 고객사의 평가표</b>를 연결하고, 그 고객사만의 기준(표준 멘트·실제 평가 기록)을 <b>고객사 예시</b>로 적어요.</td></tr>
+    <tr><td>③ 평가표</td><td>평가표를 고르고 <b>평가표</b> / <b>짝 예시</b> 탭에서 고쳐요. <b>+ 새 평가표</b>로 기존 평가표를 복사해 새로 만들어요. 저장할 때마다 이전 내용이 <code>pandora-local/backups/</code>에 남아요.</td></tr>
+    <tr><td>④ 채점 실행</td><td>최근 연습 대화로 채점을 <b>시험</b>해요(웹 리포트·DB에는 저장 안 함). 고객사를 고르면 쓸 평가표가 옆에 자동으로 표시돼요.</td></tr>
+  </table>
+
+  <h3>채점에 들어가는 재료 3가지</h3>
+  <table>
+    <tr><th style="width:150px">무엇</th><th>내용</th><th style="width:260px">저장 위치</th></tr>
+    <tr><td><b>평가표</b></td><td>그 기관의 평가 항목과 점수 기준. 맨 아래 <b>채점 항목 표</b>가 실제 채점 기준이에요.</td><td><code>rubrics/&lt;평가표&gt;/평가표.md</code></td></tr>
+    <tr><td><b>짝 예시</b></td><td>그 평가표 항목별로 "이렇게 말하면 몇 점"인 일반적인 예시</td><td><code>rubrics/&lt;평가표&gt;/예시.md</code></td></tr>
+    <tr><td><b>고객사 예시</b></td><td>그 기관만의 현장 기준 (예: "선생님" 호칭 우대, 우수자 기록). 자료가 없으면 비워 둬도 돼요.</td><td><code>fewshot/clients/&lt;고객사&gt;.md</code></td></tr>
+  </table>
+  <p class="muted">채점할 때: 고객사를 고르면 → 그 고객사에 연결된 평가표 + 짝 예시 + 고객사 예시가 함께 채점 AI에게 들어가요. 고객사 예시는 연결된 평가표 항목에 맞춰 쓴 것이라, 다른 평가표로 채점하면 자동으로 빠져요.</p>
+
+  <h3>새 고객사 추가하는 법 (예: ○○공단)</h3>
+  <ol>
+    <li><span class="step">평가표 만들기</span> — ③ 평가표에서 <b>+ 새 평가표</b> → 이름 <code>○○공단</code> → 항목 구성이 비슷한 평가표를 골라 복사.
+      <b>평가표</b> 탭 내용을 ○○공단 평가표로 바꾸고, <b>맨 아래 채점 항목 표</b>를 ○○공단 항목으로 고친 뒤 저장.</li>
+    <li><span class="step">짝 예시 쓰기</span> — 같은 화면 <b>짝 예시</b> 탭에서 항목 이름·점수를 ○○공단 채점 항목 표에 맞게 고치고 저장. 항목 이름은 표와 <b>똑같이</b> 써요.</li>
+    <li><span class="step">고객사 만들고 연결</span> — ② 고객사에서 <b>+ 새 고객사</b> → <code>○○공단</code> → <b>이 고객사의 평가표</b>에서 <code>○○공단</code> 선택 → 고객사 예시를 채우고(없으면 틀 그대로) 저장.</li>
+    <li><span class="step">시험 채점</span> — ④ 채점 실행에서 고객사 <code>○○공단</code>을 고르고 "평가표: ○○공단 (자동)"이 보이는지 확인 → <b>채점하기</b> → 리포트 확인.</li>
+    <li><span class="step">연습 상담 자동 채점에 쓰기</span> — ① 모델 설정에서 <b>기본 고객사</b>를 <code>○○공단</code>으로 바꾸고 저장.
+      연습 시나리오(AI 고객)는 웹 관리자 화면(<code>/admin/scenarios/new</code>)에서 따로 넣어요.</li>
+  </ol>
+
+  <h3>채점 항목 표 쓰는 법</h3>
+  <p>평가표 맨 아래에 이런 모양으로 둬요. 한 줄에 한 항목입니다.</p>
+<pre>```채점항목
+글   | 최초 인사 | 10/7/4/1
+글   | 연결 응대 | 10/7/4/1 | 해당없음
+음성 | 종료 시점 | 10
+```</pre>
+  <ul>
+    <li><b>첫 칸</b>: 대화 글로 판단할 수 있으면 <code>글</code>, 목소리를 들어야 하면 <code>음성</code> (음성 항목은 지금은 '음성 분석 필요'로만 표시)</li>
+    <li><b>둘째 칸</b>: 항목 이름 (평가표 본문 제목·짝 예시와 똑같이)</li>
+    <li><b>셋째 칸</b>: 고를 수 있는 점수를 큰 것부터 <code>/</code>로 (음성 항목은 만점 하나만)</li>
+    <li><b>넷째 칸(선택)</b>: 상황이 없을 수 있는 항목(연결 등)은 <code>해당없음</code> → 그 상황이 없으면 빼고 100점으로 환산</li>
+    <li>표가 틀리면(점수 순서가 섞임, 이름 중복 등) 저장할 때 이유를 알려 주고 저장하지 않아요. 만점 합이 100이 아니면 참고 안내만 나와요.</li>
+  </ul>
+
+  <h3>삭제하는 법</h3>
+  <ul>
+    <li><b>고객사 삭제</b>: ② 고객사에서 고객사를 고르고 <b>고객사 삭제</b>. 평가표 연결도 함께 지워지고, 기본 고객사였다면 '없음'으로 바뀌어요.</li>
+    <li><b>평가표 삭제</b>: ③ 평가표에서 평가표를 고르고 <b>평가표 삭제</b>. 고객사가 쓰고 있거나 기본 평가표면 지울 수 없어요(먼저 연결을 바꾸세요).</li>
+    <li>완전히 지워지지 않고 <code>pandora-local/backups/삭제됨/</code>으로 옮겨져요. 되살리려면 그 폴더에서 원래 자리(<code>rubrics/</code> 또는 <code>fewshot/clients/</code>)로 옮기고 이름을 원래대로 바꾸면 돼요.</li>
+  </ul>
+
+  <h3>막히면</h3>
+  <p>평가표 캡처와 평가 기록을 Claude에게 주면 1~3번을 대신 만들어 줄 수 있어요. 화면이 이상하면 캡처해서 보여 주세요.</p>
+</details>
 
 <section>
   <h2>▶ 연습 상담 → 웹 리포트 <span class="muted">(개인 연습·관리자 미리보기 상담만)</span></h2>
@@ -449,6 +572,7 @@ label.switch { font-size:14px; cursor:pointer; }
       <label class="row">이 고객사의 평가표 <span><select id="clientRubric" disabled></select> <span class="muted">이 고객사로 채점하면 자동으로 이 평가표를 써요</span></span></label>
       <textarea id="clientText" disabled></textarea>
       <div class="bar"><span class="msg" id="clientMsg"></span>
+        <button onclick="deleteClient()" id="delClientBtn" class="danger" disabled>고객사 삭제</button>
         <button onclick="reloadClient()" id="revertBtn" disabled>되돌리기</button>
         <button class="primary" onclick="saveClient()" id="saveClientBtn" disabled>저장</button></div>
     </div>
@@ -465,6 +589,7 @@ label.switch { font-size:14px; cursor:pointer; }
       <div class="warn" id="rubricWarn" hidden>💡 맨 아래 <b>채점 항목 표</b>(```채점항목 … ```)가 실제 채점 항목·점수 단계예요. 항목 이름이나 점수를 바꾸면 이 표도 같이 고치세요. 저장할 때 표가 틀렸으면 알려 드리고 저장하지 않아요. 짝 예시의 항목 이름도 표와 맞춰 주세요.</div>
       <textarea id="docText" disabled></textarea>
       <div class="bar"><span class="msg" id="docMsg"></span>
+        <button onclick="deleteRubric()" id="delRubricBtn" class="danger" disabled>평가표 삭제</button>
         <button onclick="openRubric(currentRubric, currentPart)" id="docRevert" disabled>되돌리기</button>
         <button class="primary" onclick="saveRubric()" id="docSave" disabled>저장</button></div>
       <div class="muted">저장할 때마다 이전 내용이 pandora-local/backups/ 에 자동으로 남아요.</div>
@@ -561,7 +686,7 @@ async function openRubric(name, part) {
   try {
     const r = await api('/api/rubric?name=' + encodeURIComponent(name) + '&part=' + part);
     currentRubric = name; currentPart = part; $('docText').value = r.content; $('docText').disabled = false;
-    $('docSave').disabled = false; $('docRevert').disabled = false;
+    $('docSave').disabled = false; $('docRevert').disabled = false; $('delRubricBtn').disabled = false;
     $('rubricWarn').hidden = false;
     $('tab-rubric').className = part === 'rubric' ? 'on' : ''; $('tab-examples').className = part === 'examples' ? 'on' : '';
     $('rubricTitle').textContent = name + ' · ' + (part === 'rubric' ? '평가표.md' : '예시.md') + ' · 쓰는 고객사: ' + (r.usedBy.length ? r.usedBy.join(', ') : '없음') + (state.settings.defaultRubric === name ? ' (기본 평가표)' : '');
@@ -573,6 +698,27 @@ async function saveRubric() {
     const r = await api('/api/rubric', { name: currentRubric, part: currentPart, content: $('docText').value });
     flash('docMsg', '저장했어요' + (r.warnings.length ? ' · 참고: ' + r.warnings.join(' ') : '') + (r.backup ? ' · 이전 내용 백업: ' + r.backup : ''), true);
   } catch (e) { flash('docMsg', e.message, false); }
+}
+async function deleteRubric() {
+  if (!currentRubric || !confirm("평가표 '" + currentRubric + "'을(를) 삭제할까요?\n(평가표와 짝 예시가 pandora-local/backups/삭제됨/ 으로 옮겨져요. 거기서 되살릴 수 있어요)")) return;
+  try {
+    const r = await api('/api/rubric-delete', { name: currentRubric });
+    state.rubrics = r.rubrics; currentRubric = null;
+    $('docText').value = ''; $('docText').disabled = true; $('docSave').disabled = true; $('docRevert').disabled = true; $('delRubricBtn').disabled = true;
+    $('rubricTitle').textContent = '왼쪽에서 평가표를 고르세요.'; renderRubrics();
+    flash('docMsg', '삭제했어요 · 옮긴 곳: ' + r.movedTo, true);
+  } catch (e) { flash('docMsg', e.message, false); }
+}
+async function deleteClient() {
+  if (!currentClient || !confirm("고객사 '" + currentClient + "'을(를) 삭제할까요?\n(고객사 예시가 pandora-local/backups/삭제됨/ 으로 옮겨지고, 평가표 연결도 지워져요)")) return;
+  try {
+    const r = await api('/api/client-delete', { name: currentClient });
+    state.clients = r.clients; state.settings = r.settings; currentClient = null;
+    $('clientText').value = ''; $('clientText').disabled = true; $('clientRubric').disabled = true;
+    $('saveClientBtn').disabled = true; $('revertBtn').disabled = true; $('delClientBtn').disabled = true;
+    $('clientTitle').textContent = '왼쪽에서 고객사를 고르거나 새로 만드세요.'; renderClients();
+    flash('clientMsg', '삭제했어요' + (r.movedTo ? ' · 옮긴 곳: ' + r.movedTo : ''), true);
+  } catch (e) { flash('clientMsg', e.message, false); }
 }
 async function newRubric() {
   const name = prompt('새 평가표 이름 (예: ○○공단)');
@@ -597,7 +743,7 @@ async function openClient(name) {
     const r = await api('/api/client?name=' + encodeURIComponent(name));
     currentClient = name; $('clientText').value = r.content; $('clientText').disabled = false;
     $('clientRubric').disabled = false; $('clientRubric').value = r.rubric || '';
-    $('saveClientBtn').disabled = false; $('revertBtn').disabled = false;
+    $('saveClientBtn').disabled = false; $('revertBtn').disabled = false; $('delClientBtn').disabled = !r.exists;
     $('clientTitle').textContent = name + '.md' + (r.exists ? '' : ' (새 파일 · 저장 전)');
     flash('clientMsg', '', true); renderClients();
   } catch (e) { flash('clientMsg', e.message, false); }
@@ -610,7 +756,7 @@ function newClient() {
 async function saveClient() {
   try {
     const r = await api('/api/client', { name: currentClient, content: $('clientText').value, rubric: $('clientRubric').value });
-    state.clients = r.clients; state.settings = r.settings; $('clientTitle').textContent = currentClient + '.md';
+    state.clients = r.clients; state.settings = r.settings; $('clientTitle').textContent = currentClient + '.md'; $('delClientBtn').disabled = false;
     flash('clientMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('clientMsg', e.message, false); }
 }
