@@ -46,18 +46,32 @@ export const INDUSTRY_LABELS: Record<(typeof INDUSTRIES)[number], string> = {
 /**
  * 쉬운 설명: 음성 대화에서 AI 고객의 말을 만드는 '발화 모델'. 시나리오 편집기에서 시나리오마다 고릅니다.
  *   "" (기본) 이면 서버 환경변수 OPENAI_REALTIME_MODEL(없으면 gpt-realtime-2.1-mini)을 씁니다.
- *   지금은 OpenAI 실시간 모델만 연결돼 있습니다. GPT-Live(노을 목소리)·Gemini Live 는 연결 작업 후 이 목록에 추가합니다.
+ *   provider(연결 방식)가 셋입니다.
+ *   - openai: OpenAI 실시간(Realtime). 대화 기록·감정 판단을 상시 서버(worker)가 통화 옆에 붙어서 합니다.
+ *   - gpt-live: OpenAI GPT-Live. 한국어 전용 목소리(노을·산들)가 있습니다.
+ *   - gemini: Google Gemini Live.
+ *   gpt-live·gemini 는 상시 서버 없이, 브라우저가 확정된 말을 웹 서버(/api/sessions/[id]/voice-turn)로 보내
+ *   저장·감정 판단을 합니다. 그래서 상시 서버를 새로 배포하지 않아도 테스트 주소에서 바로 쓸 수 있습니다.
  *   목소리는 모델마다 쓸 수 있는 것이 다르므로 voices 에 함께 적어 둡니다.
  */
+export type SpeechProvider = "openai" | "gpt-live" | "gemini";
 const OPENAI_REALTIME_VOICES = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
-export const SPEECH_MODELS: { id: string; label: string; voices: string[] }[] = [
-  { id: "", label: "기본 (서버 설정을 따름, 보통 OpenAI 실시간 2.1 mini)", voices: OPENAI_REALTIME_VOICES },
-  { id: "gpt-realtime-2.1-mini", label: "OpenAI 실시간 2.1 mini (빠르고 저렴)", voices: OPENAI_REALTIME_VOICES },
-  { id: "gpt-realtime-2.1", label: "OpenAI 실시간 2.1 (상위 모델, mini보다 몇 배 비쌈)", voices: OPENAI_REALTIME_VOICES },
+export const SPEECH_MODELS: { id: string; label: string; provider: SpeechProvider; voices: string[] }[] = [
+  { id: "", label: "기본 (서버 설정을 따름, 보통 OpenAI 실시간 2.1 mini)", provider: "openai", voices: OPENAI_REALTIME_VOICES },
+  { id: "gpt-realtime-2.1-mini", label: "OpenAI 실시간 2.1 mini (빠르고 저렴)", provider: "openai", voices: OPENAI_REALTIME_VOICES },
+  { id: "gpt-realtime-2.1", label: "OpenAI 실시간 2.1 (상위 모델, mini보다 몇 배 비쌈)", provider: "openai", voices: OPENAI_REALTIME_VOICES },
+  // 쉬운 설명: GPT-Live 는 분당 요금(말하는 중 $0.05/분)입니다. noeul=노을(여성), sandeul=산들(남성).
+  { id: "gpt-live-1.1", label: "OpenAI GPT-Live 1.1 (시험 중, 한국어 목소리 노을·산들)", provider: "gpt-live", voices: ["noeul", "sandeul"] },
+  // 쉬운 설명: Gemini Live 는 OpenAI 실시간보다 첫 대답이 2~3배 느리지만 저렴합니다(12/14 시험). 붐빌 때 연결이 거절될 수 있습니다.
+  { id: "gemini-4-live", label: "Google Gemini 4 Live (시험 중)", provider: "gemini", voices: ["Kore", "Aoede", "Zephyr"] },
 ];
 /** 시나리오에 저장된 발화 모델이 목록에 있으면 그 모델, 아니면 null(서버 기본값 사용) */
 export function speechModelFor(id: string | undefined): string | null {
   return id && SPEECH_MODELS.some((m) => m.id === id) ? id : null;
+}
+/** 발화 모델의 연결 방식. 목록에 없거나 비어 있으면 openai(기존 방식) */
+export function speechProviderFor(id: string | undefined): SpeechProvider {
+  return SPEECH_MODELS.find((m) => m.id === (id ?? ""))?.provider ?? "openai";
 }
 /** 발화 모델에서 쓸 수 있는 목소리 목록 */
 export function voicesForModel(id: string | undefined): string[] {
