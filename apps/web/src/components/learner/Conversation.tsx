@@ -11,6 +11,7 @@
  *         '텍스트로 전환'(L-23)이 있는지 확인하세요.
  *         음성은 실시간 방식입니다: 연결되면 그냥 말하고, 말을 멈추면 고객이 답합니다. [음소거]로 내 마이크만 잠깐 끌 수
  *         있습니다. 서버 판단으로 대화가 끝나면(고객이 끊음 등) 이유 안내 카드를 3.5초 보여 준 뒤 리포트로 이동합니다.
+ *         말풍선·종료 소식은 실시간 알림으로 받고, 알림이 안 올 때를 대비해 5초마다 DB를 직접 확인합니다(안전망).
  * =====================
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -122,6 +123,34 @@ export function Conversation(props: {
       .subscribe();
     return () => {
       supabase.removeChannel(ch);
+    };
+  }, [sessionId, addLine, showEndNotice]);
+
+  // 안전망: 실시간 알림이 안 와도 5초마다 DB를 직접 확인
+  useEffect(() => {
+    // 쉬운 설명: 실시간 알림 연결이 처음에 실패하면 말풍선이 안 쌓이고, 대화가 끝나도 리포트로 넘어가지 않습니다(12/21 발견).
+    //   그래서 5초마다 DB를 한 번씩 직접 확인해, 놓친 말풍선을 채우고 대화가 끝났으면 종료 안내를 띄웁니다.
+    //   알림이 잘 오고 있으면 이미 받은 말은 다시 추가되지 않으므로 화면에 차이가 없습니다.
+    const supabase = browserClient();
+    let stopped = false;
+    const check = async () => {
+      if (stopped || endedRef.current) return;
+      const [{ data: s }, { data: msgs }] = await Promise.all([
+        supabase.from("sessions").select("status, current_emotion, end_reason, handoff").eq("id", sessionId).maybeSingle(),
+        supabase.from("messages").select("seq, role, content").eq("session_id", sessionId).order("seq"),
+      ]);
+      if (stopped) return;
+      for (const m of (msgs ?? []) as ChatLine[]) addLine({ seq: m.seq, role: m.role, content: m.content });
+      const row = s as { status: string; current_emotion: number | null; end_reason?: string | null; handoff?: { status?: string } | null } | null;
+      if (!row) return;
+      if (row.current_emotion != null) setEmotion(row.current_emotion);
+      if (row.handoff?.status === "pending") setHandoffPending(true);
+      if (row.status !== "active") showEndNotice(row.end_reason, row.current_emotion);
+    };
+    const t = setInterval(() => void check().catch(() => {}), 5000);
+    return () => {
+      stopped = true;
+      clearInterval(t);
     };
   }, [sessionId, addLine, showEndNotice]);
 
