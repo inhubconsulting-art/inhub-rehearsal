@@ -11,6 +11,7 @@
  *         '텍스트로 전환'(L-23)이 있는지 확인하세요.
  *         음성은 실시간 방식입니다: 연결되면 그냥 말하고, 말을 멈추면 고객이 답합니다. [음소거]로 내 마이크만 잠깐 끌 수
  *         있습니다. 서버 판단으로 대화가 끝나면(고객이 끊음 등) 이유 안내 카드를 3.5초 보여 준 뒤 리포트로 이동합니다.
+ *         말풍선·종료 소식은 실시간 알림으로 받고, 알림이 안 올 때를 대비해 5초마다 DB를 직접 확인합니다(안전망).
  * =====================
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -125,6 +126,34 @@ export function Conversation(props: {
     };
   }, [sessionId, addLine, showEndNotice]);
 
+  // 안전망: 실시간 알림이 안 와도 5초마다 DB를 직접 확인
+  useEffect(() => {
+    // 쉬운 설명: 실시간 알림 연결이 처음에 실패하면 말풍선이 안 쌓이고, 대화가 끝나도 리포트로 넘어가지 않습니다(12/21 발견).
+    //   그래서 5초마다 DB를 한 번씩 직접 확인해, 놓친 말풍선을 채우고 대화가 끝났으면 종료 안내를 띄웁니다.
+    //   알림이 잘 오고 있으면 이미 받은 말은 다시 추가되지 않으므로 화면에 차이가 없습니다.
+    const supabase = browserClient();
+    let stopped = false;
+    const check = async () => {
+      if (stopped || endedRef.current) return;
+      const [{ data: s }, { data: msgs }] = await Promise.all([
+        supabase.from("sessions").select("status, current_emotion, end_reason, handoff").eq("id", sessionId).maybeSingle(),
+        supabase.from("messages").select("seq, role, content").eq("session_id", sessionId).order("seq"),
+      ]);
+      if (stopped) return;
+      for (const m of (msgs ?? []) as ChatLine[]) addLine({ seq: m.seq, role: m.role, content: m.content });
+      const row = s as { status: string; current_emotion: number | null; end_reason?: string | null; handoff?: { status?: string } | null } | null;
+      if (!row) return;
+      if (row.current_emotion != null) setEmotion(row.current_emotion);
+      if (row.handoff?.status === "pending") setHandoffPending(true);
+      if (row.status !== "active") showEndNotice(row.end_reason, row.current_emotion);
+    };
+    const t = setInterval(() => void check().catch(() => {}), 5000);
+    return () => {
+      stopped = true;
+      clearInterval(t);
+    };
+  }, [sessionId, addLine, showEndNotice]);
+
   // 타이머
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -223,6 +252,14 @@ export function Conversation(props: {
   // ───── 음성 모드 ─────
   const voice = useVoiceCall(sessionId, mode === "voice");
 
+  // 쉬운 설명: 말하는 동안 보이던 '임시 말풍선'이 말이 끝나면 지워지는데, 서버에 저장된 '확정 말풍선'은 조금 뒤에
+  //   들어옵니다. 그 사이 말풍선이 사라졌다 생기는 깜빡임을 없애려고, 확정 말풍선이 들어올 때까지(최대 6초)
+  //   마지막 임시 말풍선을 그대로 붙잡아 둡니다.
+  const heldCustomer = useHeldBubble(voice.liveCustomer, lines.filter((l) => l.role === "customer").length);
+  const heldLearner = useHeldBubble(voice.liveLearner, lines.filter((l) => l.role === "learner").length);
+  const showCustomerBubble = voice.liveCustomer || heldCustomer;
+  const showLearnerBubble = voice.liveLearner || heldLearner;
+
   // 쉬운 설명: 음성 연결이 안 될 때 텍스트 대화로 바꿉니다 (PRD L-23).
   async function switchToText() {
     voice.disconnect();
@@ -286,8 +323,8 @@ export function Conversation(props: {
               <Bubble key={l.seq} role={l.role} text={l.content} />
             ))}
             {streaming !== null && <Bubble role="customer" text={streaming || "…"} pending />}
-            {mode === "voice" && voice.liveCustomer && <Bubble role="customer" text={voice.liveCustomer} pending />}
-            {mode === "voice" && voice.liveLearner && <Bubble role="learner" text={voice.liveLearner} pending />}
+            {mode === "voice" && showCustomerBubble && <Bubble role="customer" text={showCustomerBubble} pending />}
+            {mode === "voice" && showLearnerBubble && <Bubble role="learner" text={showLearnerBubble} pending />}
             {/* 쉬운 설명: 고객이 연결을 받아들이면 대화 흐름 안에 '연결·이관' 제안 카드를 띄웁니다. */}
             {/* 쉬운 설명: 대화가 끝난 이유 안내 카드 (고객이 끊음, 용건 해결, 시간 초과 등) */}
             {endNotice && (
@@ -471,4 +508,37 @@ function VoiceControls({
       )}
     </div>
   );
+}
+
+/**
+ * 임시 말풍선 붙잡아 두기.
+ * 쉬운 설명: live(지금 받아 적는 글)가 비워지는 순간 마지막 글을 기억해 두고, 같은 사람의 확정 말풍선 수(confirmedCount)가
+ *   늘어나면(= 서버에 저장된 말이 들어오면) 놓아줍니다. 6초가 지나도 안 들어오면 그냥 놓아줍니다.
+ */
+function useHeldBubble(live: string, confirmedCount: number): string {
+  const [held, setHeld] = useState("");
+  const prevLive = useRef(live);
+  const countAtHold = useRef(confirmedCount);
+  /** 임시 말풍선이 처음 생긴 때의 확정 말풍선 수 */
+  const countAtStart = useRef(confirmedCount);
+  useEffect(() => {
+    if (!prevLive.current && live) countAtStart.current = confirmedCount;
+    // 확정 말풍선이 이미 먼저 들어왔으면 붙잡지 않음 (같은 말이 두 번 보이지 않게)
+    if (prevLive.current && !live && confirmedCount === countAtStart.current) {
+      setHeld(prevLive.current);
+      countAtHold.current = confirmedCount;
+    }
+    if (live) setHeld("");
+    prevLive.current = live;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
+  useEffect(() => {
+    if (held && confirmedCount > countAtHold.current) setHeld("");
+  }, [confirmedCount, held]);
+  useEffect(() => {
+    if (!held) return;
+    const t = setTimeout(() => setHeld(""), 6000);
+    return () => clearTimeout(t);
+  }, [held]);
+  return held;
 }
