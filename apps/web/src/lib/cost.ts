@@ -21,9 +21,9 @@ export const PRICES = {
   rtAudioOut: num("PRICE_RT_AUDIO_OUT", 20),
   rtTextIn: num("PRICE_RT_TEXT_IN", 0.6),
   rtTextOut: num("PRICE_RT_TEXT_OUT", 2.4),
-  // 텍스트 대화·감정 판단·평가 모델
-  textIn: num("PRICE_TEXT_IN", 0.25),
-  textOut: num("PRICE_TEXT_OUT", 2),
+  // 텍스트 대화·감정 판단·평가 모델 (기본: gpt-5.4-mini)
+  textIn: num("PRICE_TEXT_IN", 0.75),
+  textOut: num("PRICE_TEXT_OUT", 4.5),
   // 음성 대화 중 수강생 말 전사 (기본: gpt-4o-mini-transcribe)
   trAudioIn: num("PRICE_TR_AUDIO_IN", 3),
   trTextIn: num("PRICE_TR_TEXT_IN", 1.25),

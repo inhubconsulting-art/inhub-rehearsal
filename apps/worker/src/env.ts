@@ -20,8 +20,11 @@ export const env = {
   supabaseServiceKey: required("SUPABASE_SERVICE_ROLE_KEY"),
   openaiKey: required("OPENAI_API_KEY"),
   sharedSecret: required("WORKER_SHARED_SECRET"),
-  classifierModel: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5-mini",
-  evalModel: process.env.OPENAI_EVAL_MODEL || "gpt-5-mini",
+  classifierModel: process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5.4-mini",
+  evalModel: process.env.OPENAI_EVAL_MODEL || "gpt-5.4-mini",
   reasoningEffort: (process.env.OPENAI_REASONING_EFFORT || undefined) as "minimal" | "low" | "medium" | "high" | undefined,
   evalConcurrency: Math.max(1, Number(process.env.EVAL_CONCURRENCY || 4)),
+  // 쉬운 설명: "1" 이면 개인 연습·관리자 미리보기 상담은 기존 채점을 건너뛰고 판도라 채점 결과를 기다립니다.
+  //   비어 있으면(기본) 지금처럼 기존 채점을 합니다. 실제 교육 차수 상담은 이 값과 관계없이 항상 기존 채점을 합니다.
+  pandoraPractice: process.env.PANDORA_PRACTICE === "1",
 };

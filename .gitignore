@@ -17,3 +17,8 @@ Claude outputs/
 
 # 대화 시뮬레이터 결과 (npm run sim)
 simulations/
+
+# 판도라 노트북 전용 파일 (대화 분석 결과·평가표·few-shot) 과 파이썬 가상환경
+pandora-local/
+scripts/pandora/.venv/
+__pycache__/

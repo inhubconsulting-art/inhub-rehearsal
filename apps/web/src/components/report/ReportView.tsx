@@ -4,7 +4,8 @@
  *     빠뜨리거나 틀린 안내, 연결·이관 평가(인계 메모 포함), 다음 연습 추천, 강사 코멘트, 대화 전문 순서로 보여줍니다.
  * 언제: 수강생 리포트, 강사의 대화 상세, 일괄 인쇄.
  * 리뷰 포인트: PRD 6.2 리포트 구성 7가지와 순서·문구가 맞는지 확인하세요. 수강생에게 점수까지 공개하기로 한 결정이 반영되어
- *         있습니다.
+ *         있습니다. 판도라가 채점한 결과('pandora' 칸이 있음)는 윗부분(점수·평가표·감정)을 PandoraSections 로 그리고,
+ *         아래 칸(잘한 점 등)은 그대로 씁니다.
  * =====================
  */
 import Link from "next/link";
@@ -12,11 +13,14 @@ import {
   COMPETENCY_LABELS,
   END_REASON_LABELS,
   emotionLabel,
+  getPandora,
+  pandoraRecommendation,
   type EndReason,
 } from "@inhub/shared";
 import { effectiveScore, type ReportData } from "@/lib/report";
 import { Badge, Card, CardTitle } from "@/components/ui";
 import { CompetencyRadar, EmotionFlow } from "./Charts";
+import { customerEmotionLabel, PandoraBody, PandoraHeader } from "./PandoraSections";
 import { fmtDateTime } from "@/lib/format";
 import { StaffNotes } from "@/components/instructor/StaffNotes";
 
@@ -47,9 +51,37 @@ export function ReportView({
   const turning = new Set(res.emotionTurningPoints.map((t) => t.messageSeq));
   // 쉬운 설명: 강사가 점수를 보정했으면 '(강사 보정)'을 표시합니다.
   const overridden = r.notes.some((n) => n.score_override != null);
+  // 쉬운 설명: 판도라 채점 결과면 평가표 항목·감정 온도 화면을, 아니면 기존 역량 점수 화면을 보여 줍니다.
+  const pd = getPandora(res);
+  const pdRec = pandoraRecommendation(res);
 
   return (
     <div className="space-y-5">
+      {pd ? (
+        <>
+          <PandoraHeader r={r} pd={pd} score={score} overridden={overridden} staffView={staffView} anonymize={anonymize} />
+          <PandoraBody pd={pd} messages={r.messages} />
+          {res.checklist.length > 0 && (
+            <Card>
+              <CardTitle>필수 절차 체크리스트</CardTitle>
+              <ul className="space-y-2 text-sm">
+                {res.checklist.map((c) => (
+                  <li key={c.stepId} className="flex items-start gap-2">
+                    <span className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs text-white ${c.done ? "bg-emerald-500" : "bg-rose-400"}`}>
+                      {c.done ? "✓" : "✕"}
+                    </span>
+                    <span>
+                      {c.label}
+                      {c.evidenceSeq != null && <span className="ml-1 text-xs text-slate-400">#{c.evidenceSeq}</span>}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+        </>
+      ) : (
+      <>
       <Card>
         <div className="flex flex-wrap items-center gap-6">
           <div className="text-center">
@@ -109,6 +141,8 @@ export function ReportView({
           </div>
         </Card>
       </div>
+      </>
+      )}
 
       <Card>
         <CardTitle>잘한 점</CardTitle>
@@ -179,7 +213,8 @@ export function ReportView({
       <Card>
         <CardTitle>다음 연습 추천</CardTitle>
         <p>
-          <span className="font-semibold">{COMPETENCY_LABELS[res.recommendation.competency]}</span> — {res.recommendation.reason}
+          <span className="font-semibold">{pdRec ? pdRec.item : COMPETENCY_LABELS[res.recommendation.competency]}</span> —{" "}
+          {pdRec ? pdRec.reason : res.recommendation.reason}
         </p>
         {r.nextScenario && !staffView && (
           <p className="mt-2 text-sm">
@@ -222,7 +257,7 @@ export function ReportView({
                   {m.role === "learner" ? (anonymize ? "상담원" : "나") : "고객"}
                 </span>
                 <span className="flex-1">{m.content}</span>
-                {m.role === "customer" && m.emotion != null && <span className="shrink-0 text-xs text-slate-400">{emotionLabel(m.emotion)}</span>}
+                {customerEmotionLabel(pd, m) && <span className="shrink-0 text-xs text-slate-400">{customerEmotionLabel(pd, m)}</span>}
               </div>
             ))}
           </div>

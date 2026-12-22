@@ -44,6 +44,27 @@ export const INDUSTRY_LABELS: Record<(typeof INDUSTRIES)[number], string> = {
 };
 
 /**
+ * 쉬운 설명: 음성 대화에서 AI 고객의 말을 만드는 '발화 모델'. 시나리오 편집기에서 시나리오마다 고릅니다.
+ *   "" (기본) 이면 서버 환경변수 OPENAI_REALTIME_MODEL(없으면 gpt-realtime-2.1-mini)을 씁니다.
+ *   지금은 OpenAI 실시간 모델만 연결돼 있습니다. GPT-Live(노을 목소리)·Gemini Live 는 연결 작업 후 이 목록에 추가합니다.
+ *   목소리는 모델마다 쓸 수 있는 것이 다르므로 voices 에 함께 적어 둡니다.
+ */
+const OPENAI_REALTIME_VOICES = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
+export const SPEECH_MODELS: { id: string; label: string; voices: string[] }[] = [
+  { id: "", label: "기본 (서버 설정을 따름, 보통 OpenAI 실시간 2.1 mini)", voices: OPENAI_REALTIME_VOICES },
+  { id: "gpt-realtime-2.1-mini", label: "OpenAI 실시간 2.1 mini (빠르고 저렴)", voices: OPENAI_REALTIME_VOICES },
+  { id: "gpt-realtime-2.1", label: "OpenAI 실시간 2.1 (상위 모델, mini보다 몇 배 비쌈)", voices: OPENAI_REALTIME_VOICES },
+];
+/** 시나리오에 저장된 발화 모델이 목록에 있으면 그 모델, 아니면 null(서버 기본값 사용) */
+export function speechModelFor(id: string | undefined): string | null {
+  return id && SPEECH_MODELS.some((m) => m.id === id) ? id : null;
+}
+/** 발화 모델에서 쓸 수 있는 목소리 목록 */
+export function voicesForModel(id: string | undefined): string[] {
+  return (SPEECH_MODELS.find((m) => m.id === (id ?? "")) ?? SPEECH_MODELS[0]).voices;
+}
+
+/**
  * 쉬운 설명: 음성 대화에서 AI 고객이 '수강생 말이 끝났다'고 판단하는 방식.
  * OpenAI semantic_vad 를 씁니다. 침묵 길이만 보지 않고 '말이 끝난 문장인지'를 AI가 판단해서,
  * "음…", "그게…"처럼 말끝을 흐리면 더 기다려 줍니다. 최대 대기 시간은 느긋하게 8초, 보통 4초, 빠르게 2초입니다.
@@ -167,8 +188,10 @@ export const ScenarioContentSchema = z.object({
       toneInstruction: z.string().default(""),
       /** 수강생이 말을 멈췄을 때 AI 고객이 얼마나 기다렸다가 대답할지 (음성 모드) */
       waitForLearner: z.enum(WAIT_FOR_LEARNER).default("patient"),
+      /** 발화 모델 (SPEECH_MODELS 의 id). 비어 있으면 서버 기본값 */
+      model: z.string().default(""),
     })
-    .default({ voice: "marin", toneInstruction: "", waitForLearner: "patient" }),
+    .default({ voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "" }),
 });
 
 export type ScenarioContent = z.infer<typeof ScenarioContentSchema>;

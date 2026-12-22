@@ -2,7 +2,7 @@
  * ===== 쉬운 설명 =====
  * 무엇: 서버 비밀값(API 키 등)과 사용할 AI 모델 이름을 환경변수에서 읽습니다.
  * 언제: 서버 기능이 OpenAI·Supabase에 접속할 때.
- * 리뷰 포인트: 모델 기본값(gpt-realtime-2.1-mini, gpt-5-mini)이 의사결정과 맞는지 확인하세요. 값은 .env 에서
+ * 리뷰 포인트: 모델 기본값(gpt-realtime-2.1-mini, gpt-5.4-mini)이 의사결정과 맞는지 확인하세요. 값은 .env 에서
  *         바꿉니다.
  * =====================
  */
@@ -30,10 +30,10 @@ export const serverEnv = {
     return process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-4o-mini-transcribe";
   },
   get chatModel() {
-    return process.env.OPENAI_CHAT_MODEL || "gpt-5-mini";
+    return process.env.OPENAI_CHAT_MODEL || "gpt-5.4-mini";
   },
   get classifierModel() {
-    return process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5-mini";
+    return process.env.OPENAI_CLASSIFIER_MODEL || "gpt-5.4-mini";
   },
   get workerUrl() {
     return process.env.WORKER_URL || "http://localhost:8787";

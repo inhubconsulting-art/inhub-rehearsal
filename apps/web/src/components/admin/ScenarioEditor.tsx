@@ -20,13 +20,13 @@ import {
   SCENARIO_TYPES,
   SCENARIO_TYPE_LABELS,
   type ScenarioContent,
+  SPEECH_MODELS,
+  voicesForModel,
   WAIT_FOR_LEARNER,
   WAIT_FOR_LEARNER_LABELS,
   type WaitForLearner,
 } from "@inhub/shared";
 import { Button, Card, CardTitle, ErrorText, Field, Input, Select, Textarea } from "@/components/ui";
-
-const VOICES = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
 
 /** 시나리오 편집기 (PRD 5.1 템플릿, S-01 버전 저장, S-02 테스트 플레이) */
 export function ScenarioEditor({
@@ -232,10 +232,27 @@ export function ScenarioEditor({
             <Textarea value={c.persona.openingLine} onChange={(e) => setP("openingLine", e.target.value)} rows={2} />
           </Field>
           <Lines label="고객이 아는 사실 (한 줄에 하나)" value={c.customerKnowledge} onChange={(v) => set("customerKnowledge", v)} />
+          <Field label="발화 모델 (음성 모드)" hint="AI 고객의 말과 목소리를 만드는 모델입니다. 상위 모델은 연기가 나을 수 있지만 비용이 더 듭니다.">
+            <Select
+              value={c.voice.model ?? ""}
+              onChange={(e) => {
+                const model = e.target.value;
+                const voices = voicesForModel(model);
+                // 쉬운 설명: 고른 모델이 지금 목소리를 지원하지 않으면 그 모델의 첫 목소리로 바꿉니다.
+                set("voice", { ...c.voice, model, voice: voices.includes(c.voice.voice) ? c.voice.voice : voices[0] });
+              }}
+            >
+              {SPEECH_MODELS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </Select>
+          </Field>
           <div className="grid grid-cols-2 gap-2">
             <Field label="목소리">
               <Select value={c.voice.voice} onChange={(e) => set("voice", { ...c.voice, voice: e.target.value })}>
-                {VOICES.map((v) => (
+                {voicesForModel(c.voice.model).map((v) => (
                   <option key={v}>{v}</option>
                 ))}
               </Select>

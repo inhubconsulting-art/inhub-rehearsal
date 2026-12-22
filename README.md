@@ -187,7 +187,7 @@ flowchart TB
 | **화면** | Next.js 15 (App Router) · React 19 · Tailwind CSS v4 · Recharts |
 | **서버** | Next.js Route Handlers · Fastify 5 (Worker) · WebSocket |
 | **데이터** | Supabase Postgres · Realtime · Queues(pgmq) · Auth |
-| **AI** | OpenAI Realtime API (`gpt-realtime-2.1-mini`) · Responses API (`gpt-5-mini`) · Structured Outputs · `gpt-4o-mini-transcribe` |
+| **AI** | OpenAI Realtime API (`gpt-realtime-2.1-mini`) · Responses API (`gpt-5.4-mini`) · Structured Outputs · `gpt-4o-mini-transcribe` |
 | **검증** | Zod: AI 응답과 입력값의 형식 검사를 공유 패키지 하나로 |
 | **배포** | Vercel (화면, 서울 리전) · Railway (상시 서버) · GitHub 연동 자동 배포 |
 | **언어·구조** | TypeScript 단일 언어 · npm workspaces 모노레포 |
