@@ -6,12 +6,15 @@
  *     수강생 말은 '실시간' 방식입니다: 통화가 연결되면 마이크가 바로 켜지고, 말을 멈추면 고객이 알아서 답합니다
  *     (자동 말 끝 감지: api/sessions/[id]/voice/route.ts). 고객이 말하는 도중에 말하면 고객이 말을 멈춥니다(끼어들기).
  *     [음소거]를 누르면 내 마이크만 꺼져서, 옆 사람과 이야기하거나 설명할 때 고객이 듣지 않습니다.
+ *     시나리오 발화 모델이 GPT-Live·Gemini Live 면 liveVoiceClient.ts 로 연결하고, 확정된 말을 서버(voice-turn)로
+ *     보내 저장·감정 판단을 합니다(기존 OpenAI 실시간은 상시 서버가 이 일을 함).
  * 언제: 음성 모드 대화 화면에 들어오면 자동으로 연결합니다.
  * 리뷰 포인트: 마이크 권한 거부, 연결 끊김 때의 안내 문구를 확인하세요. 주변 소리에도 고객이 답할 수 있으니
  *         시연·실습 때는 이어폰 마이크와 조용한 곳을 권합니다. 기술적인 부분은 개발자 리뷰 대상입니다.
  * =====================
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { connectGemini, connectGptLive, type LiveConnection, type LiveHandlers } from "./liveVoiceClient";
 
 type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
 
@@ -34,8 +37,18 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const micRef = useRef<MediaStream | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  /** 새 발화 모델(GPT-Live·Gemini Live) 연결. 기존 OpenAI 실시간이면 null */
+  const liveRef = useRef<LiveConnection | null>(null);
+  /** 확정된 말을 서버에 한 개씩 차례로 보내기 위한 줄 (순서 보장) */
+  const turnChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  /** 연결을 끊을 때마다 1씩 올림. 연결하는 도중에 끊겼는지 알아보는 용도 */
+  const genRef = useRef(0);
 
   const disconnect = useCallback(() => {
+    genRef.current++;
+    liveRef.current?.close();
+    liveRef.current = null;
     pcRef.current?.getSenders().forEach((s) => s.track?.stop());
     pcRef.current?.close();
     pcRef.current = null;
@@ -49,11 +62,75 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
     setLiveLearner("");
   }, []);
 
+  /**
+   * 쉬운 설명: 새 발화 모델 연결. 확정된 말은 서버(voice-turn)로 보내 저장·감정 판단을 하고,
+   *   서버가 돌려준 진행 안내(감정 변화·마무리)를 통화 중인 AI 고객에게 전달합니다.
+   */
+  const connectLive = useCallback(
+    async (cfg: { provider: "gpt-live" | "gemini"; gemini?: { url: string; model: string } }) => {
+      const handlers: LiveHandlers = {
+        onConnected: () => setState("connected"),
+        onFailed: (msg) => {
+          setState("failed");
+          setError(msg);
+        },
+        onClosed: () => setState("closed"),
+        onLearnerSpeaking: setLearnerSpeaking,
+        onCustomerSpeaking: setCustomerSpeaking,
+        onLearnerLive: setLiveLearner,
+        onCustomerLive: setLiveCustomer,
+        onFinal: (role, content) => {
+          turnChainRef.current = turnChainRef.current.then(async () => {
+            try {
+              const res = await fetch(`/api/sessions/${sessionId}/voice-turn`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ role, content }),
+              });
+              const j = (await res.json().catch(() => ({}))) as { directives?: string[]; error?: string };
+              if (!res.ok) return console.warn("voice-turn failed", j.error);
+              for (const d of j.directives ?? []) liveRef.current?.inject(d);
+            } catch (e) {
+              console.warn("voice-turn error", e);
+            }
+          });
+        },
+      };
+      const gen = genRef.current;
+      let conn: LiveConnection;
+      if (cfg.provider === "gemini") {
+        if (!cfg.gemini) throw new Error("Gemini Live 연결 정보를 받지 못했습니다.");
+        conn = await connectGemini(cfg.gemini, handlers);
+      } else {
+        conn = await connectGptLive(sessionId, handlers);
+      }
+      // 쉬운 설명: 연결하는 사이에 화면을 떠났거나 다시 연결을 눌렀으면, 방금 만든 연결은 바로 닫습니다.
+      if (gen !== genRef.current) return conn.close();
+      liveRef.current = conn;
+    },
+    [sessionId],
+  );
+
   const connect = useCallback(async () => {
     disconnect();
     setError(null);
     setState("connecting");
     try {
+      // 쉬운 설명: 먼저 이 시나리오의 발화 모델 연결 방식을 서버에 묻습니다.
+      //   서버가 이 기능을 모르는 옛 버전이면(405 등) 기존 OpenAI 방식으로 연결합니다.
+      const r = await fetch(`/api/sessions/${sessionId}/voice`);
+      let cfg: { provider: string; gemini?: { url: string; model: string } } = { provider: "openai" };
+      if (r.ok) cfg = await r.json();
+      else if (r.status !== 404 && r.status !== 405) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error ?? "음성 연결 준비에 실패했습니다.");
+      }
+      if (cfg.provider === "gpt-live" || cfg.provider === "gemini") {
+        await connectLive({ provider: cfg.provider, gemini: cfg.gemini });
+        return;
+      }
+
+      // ───── 기존 OpenAI 실시간 방식 (아래는 바뀌지 않음) ─────
       // 쉬운 설명: 마이크를 켭니다. 메아리·잡음 제거를 켜 둡니다. 연결되면 바로 말할 수 있습니다.
       const mic = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -149,12 +226,13 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             : "음성 연결에 실패했습니다.",
       );
     }
-  }, [disconnect, sessionId]);
+  }, [disconnect, sessionId, connectLive]);
 
   // 쉬운 설명: [음소거] / [음소거 해제]. 내 마이크만 끄고 켭니다. 고객 목소리는 계속 들립니다.
   const toggleMute = useCallback(() => {
     const next = !muted;
     micRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next));
+    liveRef.current?.setMuted(next);
     setMuted(next);
     if (next) setLearnerSpeaking(false);
   }, [muted]);

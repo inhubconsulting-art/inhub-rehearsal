@@ -1,0 +1,120 @@
+/**
+ * ===== 쉬운 설명 =====
+ * 무엇: GPT-Live·Gemini Live 음성 통화에서 '확정된 말 한 마디'를 받아 저장하는 서버 창구.
+ *     수강생 말이면 저장만 하고, 고객 말이면 저장 → 고객 감정 판단 → 종료 규칙(flow.ts) 판단까지 합니다.
+ *     감정이 바뀌었거나 마무리 단계가 되면, 통화 중인 AI 고객에게 전할 '진행 안내' 글을 돌려줍니다
+ *     (브라우저가 그 글을 AI 고객에게 슬쩍 전달).
+ * 언제: 새 발화 모델(GPT-Live·Gemini Live) 음성 대화 중, 한 사람의 말이 끝날 때마다.
+ * 리뷰 포인트: 기존 OpenAI 실시간 방식은 상시 서버(worker, apps/worker/src/sideband.ts)가 같은 일을 합니다.
+ *         이 창구는 그 일을 웹 서버에서 똑같이 하는 것입니다(감정 판단·종료 규칙은 같은 공통 코드 사용).
+ *         OpenAI 실시간 통화에는 쓰지 않습니다(두 번 저장되지 않도록 막아 둠).
+ * =====================
+ */
+import { z } from "zod";
+import {
+  buildEmotionDirective,
+  decideTurnOutcome,
+  speechProviderFor,
+  WRAP_UP_DIRECTIVE,
+  type TranscriptLine,
+} from "@inhub/shared";
+import { adminClient } from "@/lib/supabase/admin";
+import { apiError, HttpError, requireApiUser } from "@/lib/auth";
+import {
+  addUsage,
+  appendMessage,
+  effectiveTimeLimit,
+  endSession,
+  getCohort,
+  getMessages,
+  getOwnSession,
+  loadScenarioContent,
+  setCustomerEmotion,
+} from "@/lib/domain";
+import { classifyCustomerState } from "@/lib/openai";
+
+export const maxDuration = 60;
+
+const Body = z.object({
+  role: z.enum(["learner", "customer"]),
+  content: z.string().trim().min(1).max(4000),
+});
+
+export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await ctx.params;
+    const u = await requireApiUser();
+    const session = await getOwnSession(u, id);
+    if (session.status !== "active") return Response.json({ ended: true });
+    if (session.mode !== "voice") throw new HttpError(400, "음성 대화가 아닙니다.");
+    const body = Body.safeParse(await req.json());
+    if (!body.success) throw new HttpError(400, "잘못된 요청입니다.");
+
+    const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
+    if (speechProviderFor(content.voice.model) === "openai") {
+      throw new HttpError(400, "OpenAI 실시간 통화는 상시 서버가 기록합니다.");
+    }
+
+    const cohort = await getCohort(session.cohort_id);
+    // 쉬운 설명: 제한 시간 + 30초 여유가 지났으면 저장하지 않고 대화를 끝냅니다.
+    if (Date.now() - new Date(session.started_at).getTime() > (effectiveTimeLimit(cohort, content) + 30) * 1000) {
+      await endSession(session, "time_limit");
+      return Response.json({ ended: true });
+    }
+
+    // 쉬운 설명: 수강생 말은 저장만 합니다.
+    if (body.data.role === "learner") {
+      await appendMessage(session.id, "learner", body.data.content);
+      return Response.json({ ended: false });
+    }
+
+    // 쉬운 설명: 고객 말: 저장 → 감정 판단 → 종료 규칙. (worker 의 onCustomerUtterance 와 같은 순서)
+    const customerMsg = await appendMessage(session.id, "customer", body.data.content);
+    const history = await getMessages(session.id);
+    const lines: TranscriptLine[] = history.map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
+    const prevEmotion = session.current_emotion ?? content.persona.initialEmotion;
+    const { state, usage } = await classifyCustomerState(content, lines, prevEmotion);
+    await setCustomerEmotion(session.id, state.emotion);
+    await addUsage(session.id, usage);
+
+    // 쉬운 설명: AI 고객에게 전할 진행 안내 (감정이 바뀌었을 때, 마무리 단계가 시작될 때)
+    const directives: string[] = [];
+    if (state.emotion !== prevEmotion) directives.push(buildEmotionDirective(state.emotion, { voice: true }));
+
+    const learnerTurns = history.filter((m) => m.role === "learner").length;
+    const learnerTurnsSinceWrapUp = session.resolved_at
+      ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
+      : 0;
+    const outcome = decideTurnOutcome({
+      state,
+      resolvedAt: session.resolved_at,
+      learnerTurnsSinceWrapUp,
+      learnerTurns,
+      maxTurns: content.maxTurns,
+      handoffStatus: session.handoff?.status,
+    });
+    if (outcome.startWrapUp) {
+      await adminClient().from("sessions").update({ resolved_at: new Date().toISOString() }).eq("id", session.id).then(() => {}, () => {});
+      directives.push(WRAP_UP_DIRECTIVE);
+    }
+    if (outcome.handoffPending) {
+      await adminClient()
+        .from("sessions")
+        .update({ handoff: { status: "pending", at: new Date().toISOString() } })
+        .eq("id", session.id)
+        .then(() => {}, () => {});
+    }
+    // 쉬운 설명: 끝낼 때가 되면 바로 종료합니다. 화면이 종료 안내를 몇 초 보여 주는 동안 고객의 마지막 말이 마저 들립니다.
+    if (outcome.endReason) await endSession(session, outcome.endReason);
+
+    return Response.json({
+      seq: customerMsg.seq,
+      emotion: state.emotion,
+      ended: Boolean(outcome.endReason),
+      // GPT-Live 는 안내 한 번에 길이 제한(약 500토큰)이 있어 따로따로 보냅니다.
+      directives,
+    });
+  } catch (e) {
+    return apiError(e);
+  }
+}

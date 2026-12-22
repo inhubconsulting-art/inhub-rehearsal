@@ -6,16 +6,46 @@
  * 리뷰 포인트: 수강생이 머뭇거려도 AI가 바로 끼어들지 않도록, 시나리오의 '기다려 주는 정도'(voice.waitForLearner)를
  *         OpenAI 말 끝 판단 설정(semantic_vad)으로 넘깁니다. 기본은 '느긋하게'입니다.
  *         다시 연결할 때 지금까지의 대화를 AI 고객에게 알려줘서 처음부터 다시 시작하지 않게 하는 부분을 확인하세요.
+ *         시나리오 발화 모델이 GPT-Live·Gemini Live 면 위쪽에서 갈라져 lib/liveVoice.ts 로 연결하고,
+ *         상시 서버(worker)는 붙이지 않습니다. 기존 OpenAI 실시간 연결 코드는 바뀌지 않았습니다.
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, buildEmotionDirective, speechModelFor, turnDetectionFor } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective, speechModelFor, speechProviderFor, turnDetectionFor } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
 import { serverEnv } from "@/lib/env";
+import { buildLiveInstructions, createGeminiToken, openGptLiveCall } from "@/lib/liveVoice";
 
 export const maxDuration = 30;
+
+/**
+ * 쉬운 설명: 브라우저가 연결 전에 '이 시나리오는 어떤 방식으로 연결하나요?'를 묻는 창구.
+ *   openai·gpt-live 는 방식 이름만 알려 주고, gemini 는 1회용 임시 열쇠까지 만들어 줍니다.
+ */
+export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await ctx.params;
+    const u = await requireApiUser();
+    const session = await getOwnSession(u, id);
+    if (session.status !== "active") throw new HttpError(409, "이미 종료된 대화입니다.");
+    if (session.mode !== "voice") throw new HttpError(400, "음성 대화가 아닙니다.");
+    const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
+    const provider = speechProviderFor(content.voice.model);
+    if (provider !== "gemini") return Response.json({ provider });
+    // 이전 OpenAI 실시간 통화가 남아 있으면 정리 (모델을 바꾼 뒤 다시 연결하는 경우)
+    if (session.openai_call_id) {
+      await hangupCall(session.openai_call_id).catch(() => {});
+      await adminClient().from("sessions").update({ openai_call_id: null }).eq("id", session.id);
+    }
+    const instructions = await buildLiveInstructions(session, content);
+    const gemini = await createGeminiToken({ model: content.voice.model, instructions, content });
+    return Response.json({ provider, gemini });
+  } catch (e) {
+    return apiError(e);
+  }
+}
 
 /**
  * 음성 통화 연결 (OpenAI Realtime "unified interface").
@@ -34,6 +64,21 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!offer.startsWith("v=")) throw new HttpError(400, "잘못된 연결 요청입니다.");
 
     const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
+
+    // 쉬운 설명: 발화 모델이 GPT-Live 면 여기서 따로 연결하고 끝냅니다. 상시 서버(worker)는 붙이지 않고,
+    //   대화 기록·감정 판단은 브라우저가 voice-turn 창구로 보내 처리합니다. (아래 OpenAI 실시간 방식은 그대로)
+    const provider = speechProviderFor(content.voice.model);
+    if (provider === "gemini") throw new HttpError(400, "Gemini Live 는 이 방식으로 연결하지 않습니다. 화면을 새로고침해 주세요.");
+    if (provider === "gpt-live") {
+      if (session.openai_call_id) {
+        await hangupCall(session.openai_call_id).catch(() => {});
+        await adminClient().from("sessions").update({ openai_call_id: null }).eq("id", session.id);
+      }
+      const liveInstructions = await buildLiveInstructions(session, content);
+      const sdp = await openGptLiveCall({ offer, model: content.voice.model, instructions: liveInstructions, content, userId: u.id });
+      return new Response(sdp, { headers: { "Content-Type": "application/sdp" } });
+    }
+
     // 쉬운 설명: 통화를 시작(또는 재연결)할 때의 고객 감정을 지시문 끝에 붙입니다. 통화 중 감정이 바뀌면 worker 가 따로 알려 줍니다.
     let instructions =
       buildCustomerInstructions(content, "voice") +
