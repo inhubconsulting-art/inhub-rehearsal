@@ -18,7 +18,10 @@
 #     evaluations 표의 같은 자리(상담당 1개)에 저장하므로 웹 리포트 화면이 판도라 결과로 바뀝니다. prompt_version 이 'pandora-' 로 시작.
 #   - 평가표·few-shot 파일은 pandora-local/ (노트북 전용, GitHub 에 안 올라감)에서 읽습니다.
 #   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
-#   - 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
+#   - (md 평가표) 음성 전용 3항목(20점)은 채점하지 않고, 글로 채점한 80점 만점을 100점으로 환산합니다.
+#   - (엑셀 평가표, rubrics/<이름>/평가표.xlsx · xlsx_rubric.py) 시트 4개를 원문 그대로 AI에게 주고, 총점 = 기본 10항목 100점 + 가감점(0~100).
+#     통화 만족도는 AI의 C1~C6 판정으로 프로그램이 판정절차대로 계산, 음성과 전달력은 7점 잠정, 불쾌 유발 언행(음성 확인)은 적용 안 함,
+#     맞이인사 성명은 글에 이름이 있으면 잠정 인정 (사용자 결정 2026-12-22). 잠정·확인 필요는 리포트 '평가자 확인 필요'에 표시.
 #   - 평가표는 고객사마다 고를 수 있습니다(관리 페이지에서 고객사에 평가표 연결 → settings.json 의 clientRubrics).
 #     항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로, 새 평가표를 추가해도 코드는 안 고칩니다.
 #   - 감정 분석은 점수에 쓰지 않고, 리포트의 '감정 흐름 해설'(어떤 상담사 말에 감정이 바뀌었는지)에만 씁니다.
@@ -45,10 +48,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "pii"))
 import analyze as emo  # noqa: E402  (감정 분석 도구를 그대로 다시 씀)
 import mask as pii  # noqa: E402  (가명처리 시험 도구를 그대로 다시 씀)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import xlsx_rubric as xr  # noqa: E402  (엑셀 평가표 읽기·통화 만족도 계산)
+
 LOCAL = emo.ROOT / "pandora-local"
-# 쉬운 설명: 평가표 폴더. rubrics/<평가표 이름>/평가표.md (+ 짝 예시 예시.md). 예: rubrics/안산도시공사/평가표.md
+# 쉬운 설명: 평가표 폴더. rubrics/<평가표 이름>/평가표.md (+ 짝 예시 예시.md) 또는 평가표.xlsx (엑셀 평가표, 예시 시트 포함).
+#   예: rubrics/안산도시공사/평가표.md, rubrics/PINO_전화친절도/평가표.xlsx. 둘 다 있으면 엑셀을 씁니다.
 RUBRICS_DIR = LOCAL / "rubrics"
 RUBRIC_FILE = "평가표.md"
+RUBRIC_XLSX = "평가표.xlsx"
 EXAMPLES_FILE = "예시.md"
 # 쉬운 설명: 고객사별 채점 예시 폴더. --client 안산도시공사 → fewshot/clients/안산도시공사.md 를 공통 예시 뒤에 붙임
 CLIENTS_DIR = LOCAL / "fewshot" / "clients"
@@ -64,6 +72,9 @@ DEFAULT_SETTINGS = {
     "defaultRubric": "안산도시공사",  # 고객사가 없거나 고객사에 평가표가 연결되지 않았을 때 쓰는 평가표
     "clientRubrics": {},  # 고객사 → 평가표 이름 (예: {"안산도시공사": "안산도시공사"})
     "pseudonymize": True,  # 채점 AI(OpenAI)로 보내기 전에 대화를 가명처리할지
+    # 쉬운 설명: 채점 AI의 생각 깊이(reasoning effort). 비우면 모델 기본값. 높일수록 점수가 덜 흔들리지만 느리고 비쌈.
+    #   쓸 수 있는 값: none / low / medium / high (.env 의 PANDORA_EVAL_REASONING 이 있으면 그 값이 먼저)
+    "evalReasoning": "",
 }
 
 
@@ -146,11 +157,40 @@ def parse_items_block(text: str) -> tuple[dict, list[str], list[str]]:
 def list_rubrics() -> list[str]:
     if not RUBRICS_DIR.exists():
         return []
-    return sorted(d.name for d in RUBRICS_DIR.iterdir() if d.is_dir() and (d / RUBRIC_FILE).exists())
+    return sorted(
+        d.name for d in RUBRICS_DIR.iterdir() if d.is_dir() and ((d / RUBRIC_FILE).exists() or (d / RUBRIC_XLSX).exists())
+    )
+
+
+def rubric_format(name: str) -> str:
+    """평가표 종류: 'excel'(평가표.xlsx) 또는 'md'(평가표.md)."""
+    return "excel" if (RUBRICS_DIR / name / RUBRIC_XLSX).exists() else "md"
+
+
+def load_excel(name: str) -> dict:
+    """엑셀 평가표 → 채점에 쓰는 모양. AI가 채점하는 항목(items)에서 통화 만족도(프로그램 계산)·잠정 점수 항목은 뺌."""
+    x = xr.load_excel_rubric(RUBRICS_DIR / name / RUBRIC_XLSX)
+    if x["errors"]:
+        raise SystemExit(f"엑셀 평가표 '{name}' 에 문제가 있습니다:\n- " + "\n- ".join(x["errors"]))
+    skip = {xr.SATISFACTION_ITEM, *xr.PROVISIONAL_ITEMS}
+    return {
+        "name": name,
+        "format": "excel",
+        "text": x["text"],
+        "examples": x["examples"],
+        "items": [(n, lv) for n, lv in x["allItems"] if n not in skip],
+        "allItems": x["allItems"],
+        "adjustments": x["adjustments"],
+        "na": [],
+        "voice": [],
+        "warnings": x["warnings"],
+    }
 
 
 def load_rubric(name: str) -> dict:
-    """평가표 이름 → {name, text, examples, items, na, voice, warnings}. 문제가 있으면 멈춤."""
+    """평가표 이름 → {name, format, text, examples, items, na, voice, warnings}. 문제가 있으면 멈춤."""
+    if name and (RUBRICS_DIR / name / RUBRIC_XLSX).exists():
+        return load_excel(name)
     path = RUBRICS_DIR / name / RUBRIC_FILE
     if not name or not path.exists():
         raise SystemExit(f"평가표 '{name}' 이(가) 없습니다. (찾은 평가표: {', '.join(list_rubrics()) or '없음'})")
@@ -159,7 +199,7 @@ def load_rubric(name: str) -> dict:
     if errors:
         raise SystemExit(f"평가표 '{name}' 의 채점 항목 표에 문제가 있습니다:\n- " + "\n- ".join(errors))
     ex = RUBRICS_DIR / name / EXAMPLES_FILE
-    return {"name": name, "text": text, "examples": read_local(ex) if ex.exists() else None, **parsed, "warnings": warns}
+    return {"name": name, "format": "md", "text": text, "examples": read_local(ex) if ex.exists() else None, **parsed, "warnings": warns}
 
 
 def resolve_rubric_name(client_name: str | None, settings: dict, override: str | None = None) -> str:
@@ -180,8 +220,10 @@ def client_for_rubric(client_name: str | None, settings: dict, rubric: dict) -> 
 
 
 def rubric_summary(rubric: dict) -> dict:
-    """채점 결과에 함께 남기는 평가표 요약 (리포트 표·웹 결과에 씀)."""
-    return {"name": rubric["name"], "items": rubric["items"], "na": rubric["na"], "voice": rubric["voice"]}
+    """채점 결과에 함께 남기는 평가표 요약 (리포트 표·웹 결과에 씀). 엑셀 평가표는 items 에 기본 항목 전체를 담음."""
+    if rubric.get("format") == "excel":
+        return {"name": rubric["name"], "format": "excel", "items": rubric["allItems"], "na": [], "voice": [], "adjustments": rubric["adjustments"]}
+    return {"name": rubric["name"], "format": "md", "items": rubric["items"], "na": rubric["na"], "voice": rubric["voice"]}
 
 
 # ---------- 재료 읽기 ----------
@@ -293,16 +335,51 @@ def emotion_block(models: emo.Models, er: dict) -> str:
 {chr(10).join(tp_rows) if tp_rows else '- (없음)'}"""
 
 
-INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 평가표로 상담을 채점하는 평가자입니다.
+INSTRUCTIONS_HEAD = """당신은 경력 15년의 CS 교육 강사이자, 고객사 평가표로 상담을 채점하는 평가자입니다.
 아래 평가표로 '상담사'의 응대를 채점하고 코칭 리포트를 씁니다. 목적은 코칭입니다. 구체적이고 따뜻하되 문제는 분명히 짚습니다.
+"""
 
+SCORING_MD = """
 # 채점 규칙
 - itemScores: 평가표 맨 아래 '채점 항목 표'의 '글' 항목 «N»개를 모두, 표 순서대로 채점합니다. '음성' 항목은 채점하지 않습니다.
 - 각 항목 score 는 채점 항목 표의 점수 단계 중 하나만 씁니다(예: «EX»). 단계 사이 점수는 쓰지 않습니다.
 «NA»
 - reason: 평가표의 어느 단계 기준에 해당하는지와 그 근거를 한두 문장으로 씁니다. 근거가 된 상담사 발화 번호를 evidenceSeqs 에 넣습니다.
 - 채점 예시(few-shot)가 주어지면 그 예시의 점수 감각에 맞춰 채점합니다. 예시 문장과 똑같지 않아도 비슷한 수준이면 같은 단계를 줍니다.
-- goodPoints 2~3개, improvements 2~3개: 반드시 '상담사' 발화의 seq 와 그 발화 원문 일부(quote)를 인용합니다. 고객 발화는 인용하지 않습니다.
+"""
+
+# 쉬운 설명: 엑셀 평가표용 채점 규칙. 평가 기준 자체는 엑셀 원문(아래 '[엑셀 시트]')을 따르고,
+#   여기에는 '무엇을 어떤 칸에 쓰는지'와 '전사문만 있을 때의 처리'(사용자 결정 2026-12-22)만 적습니다.
+SCORING_EXCEL = """
+# 채점 규칙 (엑셀 평가표)
+- 평가 기준은 아래 '[엑셀 시트]' 원문(전화친절도_AI산출용 · 신호어 사전 · 정성적 만족도_판정절차)과 '판정 예시' 시트입니다.
+  원문의 판정 기준·예외·경계 판단(두 단계가 겹치면 낮은 단계, 같은 원인은 한 번만 차감 등)을 그대로 따릅니다.
+  원문이 가리키는 다른 시트(겹치는신호_정리, 만족도_판정예시 등)는 제공되지 않습니다.
+- itemScores: 기본 항목 중 «ITEMS» «N»개를 모두, 표 순서대로 채점합니다.
+  score 는 그 항목의 점수 단계 중 하나만 씁니다(예: «EX»). applicable 은 항상 true.
+  '통화 만족도'와 '음성과 전달력'은 itemScores 에 넣지 않습니다(프로그램이 처리합니다).
+- reason: 원문 '점수별 판정 기준'의 어느 단계에 해당하는지(원문 표현을 살려)와 근거를 한두 문장으로. 근거 상담사 발화 번호를 evidenceSeqs 에.
+- 이 상담은 녹음 없이 글로 받아쓴 전사문만 있습니다. 전사문 처리:
+  · 맞이인사: 첫 상담사 발화에 이름이 글로 있으면 성명을 잠정 인정합니다(발음은 확인할 수 없음). reason 끝에 "(성명 잠정 인정 · 발음 확인 필요)".
+    개인정보 보호로 [이름1]·[성명]처럼 가려진 이름도 이름을 말한 것으로 봅니다(신호어 사전: '실명 또는 [성명]').
+    잠정 인정한 성명은 요소 1개로 셉니다. 인사말·소속·성명이 첫 발화에 모두 있으면 5점입니다(발음 불안정은 음성 확인 때 평가자가 반영).
+  · '음성과 전달력' 잠정 점수와 '성명 발음' 확인 필요는 프로그램이 자동으로 남기므로 reviewNotes 에 따로 쓰지 않습니다.
+- 마무리 인사: 고객이 먼저 끊어 상담사가 마무리할 기회가 없었더라도 원문 기준 그대로 채점합니다(인사 없이 끝났으면 1점). '해당 없음'이나 잠정 점수로 두지 않습니다. (사용자 결정 2026-12-22)
+  · 어조·발음·한숨처럼 음성으로만 알 수 있는 것은 추정하지 않습니다. 원문이 '음성 근거가 없으면 보류'라고 한 경우는
+    글로 확인되는 내용만으로 가능한 높은 단계를 잠정 적용하고, reviewNotes 에 평가자가 확인할 내용을 적습니다.
+- adjustments: 가점·감점 «ADJ» 각각 applied(이 통화에 해당하는지), reason, evidenceSeqs 를 씁니다. 해당 없으면 applied=false, reason 은 짧게.
+  각 사유는 한 통화에 한 번만. 같은 행동은 가장 직접적인 항목에서만 반영합니다.
+  '불쾌 유발 언행'은 원문대로 음성으로 확인해야 하므로 applied=false 로 두고, 의심되는 발화가 있으면 reason 과 reviewNotes 에 적습니다.
+- satisfaction: '정성적 만족도_판정절차' 시트대로 C1~C6 를 하나씩 judgment(O·△·X), reason(세부 기준 C1-1 등과 근거), evidenceSeqs 로 판정합니다.
+  C2 는 O 또는 X 만 씁니다. 적용할 상황 자체가 없는 세부 기준은 판정에서 빼고, 그 요소 전체에 해당 상황이 없으면 O 입니다.
+- expectations: 기대 이상 요소 E1~E5 중 이 통화에 있는 것만 code, reason, evidenceSeqs 로. 없으면 빈 배열.
+- 통화 만족도 점수(10/7/4/1)는 직접 매기지 않습니다. 프로그램이 판정절차의 '점수 계산'(미충족 개수·1점 우선·상한)대로 계산합니다.
+- habitFeedback: 원문 '습관어 피드백 (무감점)'. 단순 습관어(어, 뭐냐면, 그니깐 등)가 있으면 원문 '작성 예시'처럼 한두 문장, 없으면 빈 문자열.
+- reviewNotes: 평가자가 원음이나 음성으로 확인해야 할 부분 [{item, note}]. 없으면 빈 배열.
+- 판정 예시 시트의 '권장 표현'과 '개선 원안'의 말투를 improvements.betterExample 에 참고합니다.
+"""
+
+REPORT_RULES = """- goodPoints 2~3개, improvements 2~3개: 반드시 '상담사' 발화의 seq 와 그 발화 원문 일부(quote)를 인용합니다. 고객 발화는 인용하지 않습니다.
 - improvements.betterExample: 매뉴얼 화법(청유형·긍정화법·쿠션화법)으로 그 상황에서 그대로 따라 말할 수 있는 문장.
 - checklist: 시나리오 필수 절차마다 수행 여부와 근거 발화 seq (없으면 null). 필수 절차가 없으면 빈 배열.
 - missedInfo: '반드시 안내해야 할 내용'과 '상담사가 알고 있는 사실·정책'에 비춰 빠뜨렸거나(missing) 틀리게(wrong) 안내한 내용.
@@ -323,6 +400,13 @@ INSTRUCTIONS = """당신은 경력 15년의 CS 교육 강사이자, 고객사 �
 def instructions_for(rubric: dict) -> str:
     """채점 규칙 글에 고른 평가표의 항목 수·예시·해당 없음 규칙을 채워 넣음."""
     first, levels = rubric["items"][0]
+    if rubric.get("format") == "excel":
+        return INSTRUCTIONS_HEAD + (
+            SCORING_EXCEL.replace("«ITEMS»", ", ".join(f"'{n}'" for n, _ in rubric["items"]))
+            .replace("«N»", str(len(rubric["items"])))
+            .replace("«EX»", f"'{first}' 항목은 {', '.join(map(str, levels))} 중 하나")
+            .replace("«ADJ»", ", ".join(f"'{a['name']}'({a['value']:+d})" for a in rubric["adjustments"]))
+        ) + "\n# 리포트 규칙\n" + REPORT_RULES
     na = (
         "- applicable: 보통 true 입니다. 채점 항목 표에서 '해당없음'이 붙은 항목("
         + ", ".join(f"'{n}'" for n in rubric["na"])
@@ -330,20 +414,40 @@ def instructions_for(rubric: dict) -> str:
         if rubric["na"]
         else "- applicable: 항상 true 로 둡니다."
     )
-    return (
-        INSTRUCTIONS.replace("«N»", str(len(rubric["items"])))
+    return INSTRUCTIONS_HEAD + (
+        SCORING_MD.replace("«N»", str(len(rubric["items"])))
         .replace("«EX»", f"'{first}' 항목은 {', '.join(map(str, levels))} 중 하나")
         .replace("«NA»", na)
-    )
+    ) + REPORT_RULES
 
 
-def output_schema(item_names: list[str]) -> dict:
+def output_schema(rubric: dict) -> dict:
     def obj(props: dict) -> dict:
         return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
 
     s, i, b = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+    seqs = {"type": "array", "items": i}
+    item_names = [n for n, _ in rubric["items"]]
+    rec_names = [n for n, _ in rubric.get("allItems", rubric["items"])]
+    extra = {}
+    if rubric.get("format") == "excel":
+        # 쉬운 설명: 엑셀 평가표만 쓰는 칸 (가감점 · 통화 만족도 C1~C6 판정 · 기대 이상 요소 · 습관어 · 평가자 확인 필요)
+        extra = {
+            "adjustments": {
+                "type": "array",
+                "items": obj({"name": {"type": "string", "enum": [a["name"] for a in rubric["adjustments"]]}, "applied": b, "reason": s, "evidenceSeqs": seqs}),
+            },
+            "satisfaction": {
+                "type": "array",
+                "items": obj({"code": {"type": "string", "enum": xr.C_CODES}, "judgment": {"type": "string", "enum": ["O", "△", "X"]}, "reason": s, "evidenceSeqs": seqs}),
+            },
+            "expectations": {"type": "array", "items": obj({"code": {"type": "string", "enum": xr.E_CODES}, "reason": s, "evidenceSeqs": seqs})},
+            "habitFeedback": s,
+            "reviewNotes": {"type": "array", "items": obj({"item": s, "note": s})},
+        }
     return obj(
         {
+            **extra,
             "itemScores": {
                 "type": "array",
                 "items": obj(
@@ -361,7 +465,7 @@ def output_schema(item_names: list[str]) -> dict:
             "handoffReview": obj({"needed": b, "done": b, "comment": s}),
             "emotionReview": s,
             "turningPointReasons": {"type": "array", "items": obj({"customerSeq": i, "reason": s})},
-            "recommendation": obj({"item": {"type": "string", "enum": item_names}, "reason": s}),
+            "recommendation": obj({"item": {"type": "string", "enum": rec_names}, "reason": s}),
         }
     )
 
@@ -408,6 +512,133 @@ def postprocess(raw: dict, learner_seqs: set[int], rubric: dict) -> dict:
     return {**raw, "items": items, "textScore": got, "textMax": text_max, "totalScore": total, "grade": grade_from_score(total), "warnings": warnings}
 
 
+def _fit_level(name: str, value, levels: list[int], warnings: list[str]) -> tuple[int, bool]:
+    """점수를 평가표 단계로 맞춤 (단계에 없으면 가까운 단계, 같으면 낮은 쪽)."""
+    if value in levels:
+        return value, False
+    fixed = min(levels, key=lambda v: (abs(v - (value or 0)), v))
+    warnings.append(f"{name}: {value}점 → 평가표 단계 {fixed}점으로 고침")
+    return fixed, True
+
+
+def postprocess_excel(raw: dict, learner_seqs: set[int], rubric: dict) -> dict:
+    """엑셀 평가표: 항목 점수 검사 → 잠정 점수 → 가감점 → 통화 만족도 계산(판정절차) → 총점(기본 100점 + 가감점, 0~100)."""
+    warnings: list[str] = []
+    review = [dict(n) for n in raw.get("reviewNotes", [])]
+    by_item = {x["item"]: x for x in raw.get("itemScores", [])}
+    levels_of = dict(rubric["allItems"])
+    got: dict[str, dict] = {}
+    for name, levels in rubric["items"]:
+        x = by_item.get(name)
+        if not x:
+            warnings.append(f"{name}: 채점 누락")
+            got[name] = {"item": name, "score": None, "max": levels[0], "reason": "(채점 누락)", "evidenceSeqs": [], "fixed": False}
+            continue
+        score, fixed = _fit_level(name, x["score"], levels, warnings)
+        got[name] = {"item": name, "score": score, "max": levels[0], "reason": x["reason"], "evidenceSeqs": x["evidenceSeqs"], "fixed": fixed}
+    if xr.GREETING_ITEM in got:
+        got[xr.GREETING_ITEM]["provisional"] = True
+        review.insert(0, {"item": xr.GREETING_ITEM, "note": "성명 발음은 전사문으로 확인할 수 없어요. 원음으로 확인해 주세요."})
+    for name, value in xr.PROVISIONAL_ITEMS.items():
+        got[name] = {
+            "item": name,
+            "score": value,
+            "max": levels_of[name][0],
+            "reason": f"전사문만 있어 평가표 채점 원칙(음성 판단)대로 {value}점을 잠정 적용했어요. 음성 확인 후 평가자가 확정합니다.",
+            "evidenceSeqs": [],
+            "fixed": False,
+            "provisional": True,
+        }
+        review.insert(0, {"item": name, "note": f"음성 확인 전 잠정 {value}점이에요. 녹음으로 밝은 톤·속도·발음을 확인해 확정해 주세요."})
+
+    # 쉬운 설명: 가감점. 음성으로만 확인하는 사유(불쾌 유발 언행)는 전사문으로 적용하지 않음
+    by_adj = {a["name"]: a for a in raw.get("adjustments", [])}
+    adjustments = []
+    for a in rubric["adjustments"]:
+        x = by_adj.get(a["name"]) or {"applied": False, "reason": "(판정 누락)", "evidenceSeqs": []}
+        if a["name"] not in by_adj:
+            warnings.append(f"{a['name']}: 가감점 판정 누락 → 적용 안 함")
+        applied = bool(x["applied"])
+        if a["voiceOnly"]:
+            if applied:
+                warnings.append(f"{a['name']}: 음성 확인이 필요한 감점이라 적용하지 않고 확인 필요로 남김")
+            review.append({"item": a["name"], "note": "음성으로 확인해야 하는 감점이라 전사문으로는 적용하지 않았어요." + (f" 의심 발화: {x['reason']}" if applied else "")})
+            applied = False
+        adjustments.append({"name": a["name"], "value": a["value"], "applied": applied, "voiceOnly": a["voiceOnly"], "reason": x["reason"], "evidenceSeqs": x["evidenceSeqs"]})
+    applied_names = {a["name"] for a in adjustments if a["applied"]}
+
+    # 쉬운 설명: 통화 만족도 — AI의 C1~C6 판정 + 기대 이상 요소로 판정절차 계산
+    by_c = {c["code"]: c for c in raw.get("satisfaction", [])}
+    for code in xr.C_CODES:
+        if code not in by_c:
+            warnings.append(f"통화 만족도 {code}: 판정 누락 → O 로 봄")
+            by_c[code] = {"code": code, "judgment": "O", "reason": "(판정 누락)", "evidenceSeqs": []}
+    scores = {n: x["score"] for n, x in got.items()}
+    e_list = {e["code"]: e for e in raw.get("expectations", [])}
+    e_notes = []
+    if "E3" in e_list and scores.get(xr.EMPATHY_ITEM) != 10:
+        e_notes.append(f"E3 제외 ({xr.EMPATHY_ITEM} {scores.get(xr.EMPATHY_ITEM)}점, 10점일 때만 인정)")
+        e_list.pop("E3")
+    needs = xr.NEEDS_BONUS in applied_names
+    if needs and "E4" not in e_list:
+        e_list["E4"] = {"code": "E4", "reason": f"{xr.NEEDS_BONUS} 가점 적용", "evidenceSeqs": next(a["evidenceSeqs"] for a in adjustments if a["name"] == xr.NEEDS_BONUS)}
+    elif not needs and "E4" in e_list:
+        e_notes.append(f"E4 제외 ({xr.NEEDS_BONUS} 가점이 적용되지 않음)")
+        e_list.pop("E4")
+    sat = xr.satisfaction_score({c: by_c[c]["judgment"] for c in xr.C_CODES}, set(e_list), scores, applied_names)
+    warnings += [f"통화 만족도: {f}" for f in sat["forced"] + e_notes]
+    sat_name = xr.SATISFACTION_ITEM
+    got[sat_name] = {
+        "item": sat_name,
+        "score": sat["score"],
+        "max": levels_of[sat_name][0],
+        "reason": sat["explain"],
+        "evidenceSeqs": sorted({s for c in by_c.values() for s in c["evidenceSeqs"]}),
+        "fixed": False,
+        "computed": True,
+    }
+    satisfaction = {
+        "judgments": [{**by_c[c], "judgment": sat["judgments"][c], "aiJudgment": by_c[c]["judgment"]} for c in xr.C_CODES],
+        "expectations": list(e_list.values()),
+        "unmet": sat["unmet"],
+        "base": sat["base"],
+        "caps": sat["caps"],
+        "score": sat["score"],
+        "explain": sat["explain"],
+        "notes": sat["forced"] + e_notes,
+    }
+
+    # 쉬운 설명: '평가자 확인 필요'는 항목당 한 줄로 합침 (프로그램 메모 + AI가 덧붙인 구체적인 내용)
+    merged: dict[str, str] = {}
+    for n in review:
+        merged[n["item"]] = f'{merged[n["item"]]} · {n["note"]}' if n["item"] in merged and n["note"] not in merged[n["item"]] else merged.get(n["item"], n["note"])
+    review = [{"item": k, "note": v} for k, v in merged.items()]
+
+    items = [{**got[n], "na": False} for n, _ in rubric["allItems"]]
+    base = sum(x["score"] or 0 for x in items)
+    adj_total = sum(a["value"] for a in adjustments if a["applied"])
+    total = max(0, min(100, base + adj_total))
+    for kind in ("goodPoints", "improvements"):
+        for p in raw.get(kind, []):
+            if p["messageSeq"] not in learner_seqs:
+                warnings.append(f"{kind} 인용 오류: #{p['messageSeq']}는 상담사 발화가 아님")
+    return {
+        **raw,
+        "format": "excel",
+        "items": items,
+        "adjustments": adjustments,
+        "satisfaction": satisfaction,
+        "reviewNotes": review,
+        "baseScore": base,
+        "adjustTotal": adj_total,
+        "textScore": base,
+        "textMax": 100,
+        "totalScore": total,
+        "grade": grade_from_score(total),
+        "warnings": warnings,
+    }
+
+
 def client_fewshot_path(client_name: str | None) -> Path | None:
     """고객사 이름 → 고객사별 예시 파일 (없으면 None)."""
     if not client_name:
@@ -436,21 +667,24 @@ def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fe
     # 쉬운 설명: 가명처리한 대화(sendLines)가 있으면 그걸 보냄 (원문은 노트북에만)
     user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv.get('sendLines') or conv['lines'])}"
     started = time.time()
+    effort = os.environ.get("PANDORA_EVAL_REASONING") or load_settings().get("evalReasoning") or ""
     res = client.responses.create(
         model=model,
         instructions=instructions,
         input=user_input,
-        text={"format": {"type": "json_schema", "name": "pandora_evaluation", "schema": output_schema([n for n, _ in rubric["items"]]), "strict": True}},
+        text={"format": {"type": "json_schema", "name": "pandora_evaluation", "schema": output_schema(rubric), "strict": True}},
+        **({"reasoning": {"effort": effort}} if effort else {}),
     )
     raw = json.loads(res.output_text)
     learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
-    out = postprocess(raw, learner_seqs, rubric)
+    out = postprocess_excel(raw, learner_seqs, rubric) if rubric.get("format") == "excel" else postprocess(raw, learner_seqs, rubric)
     out["rubric"] = rubric_summary(rubric)
     u = res.usage
     out["meta"] = {
         "model": model,
         "rubric": rubric["name"],
         "fewshot": use_fewshot,
+        "reasoning": effort or None,
         "client": client_name if (use_fewshot and client_fewshot_path(client_name)) else None,
         "seconds": round(time.time() - started, 1),
         "pseudonymized": bool(conv.get("pii", {}).get("on")),
@@ -473,6 +707,10 @@ def score_cell(x: dict | None, other: dict | None) -> str:
         return f'<td><div class="sc muted">해당 없음</div><div class="why">{esc(x["reason"])}</div></td>'
     diff = other is not None and (other.get("score"), other.get("na")) != (x.get("score"), x.get("na"))
     fixed = ' <span class="flag" title="AI가 평가표 단계에 없는 점수를 줘서 고침">고침</span>' if x.get("fixed") else ""
+    if x.get("provisional"):
+        fixed += ' <span class="flag" title="음성 확인 전 잠정 점수">잠정</span>'
+    if x.get("computed"):
+        fixed += ' <span class="flag" title="C1~C6 판정으로 프로그램이 계산">계산</span>'
     return (
         f'<td><div class="sc{" diff" if diff else ""}">{x["score"] if x["score"] is not None else "-"}'
         f'<span class="max"> / {x["max"]}</span>{fixed}</div>'
@@ -502,6 +740,23 @@ def items_table(variants: list[tuple[str, dict]]) -> str:
             + "".join('<td class="muted">음성 분석 필요 (다음 단계)</td>' for _ in variants)
             + "</tr>"
         )
+    if rubric.get("format") == "excel":
+        # 쉬운 설명: 엑셀 평가표 — 가점·감점 줄과 '기본 + 가감점' 총점
+        for a in rubric["adjustments"]:
+            cells = []
+            for _, ev in variants:
+                x = next(y for y in ev["adjustments"] if y["name"] == a["name"])
+                mark = f'{x["value"]:+d}' if x["applied"] else ("음성 확인 필요" if x["voiceOnly"] else "해당 없음")
+                ev_s = f' <span class="muted">(근거 #{", #".join(map(str, x["evidenceSeqs"]))})</span>' if x["applied"] and x["evidenceSeqs"] else ""
+                cells.append(f'<td><div class="sc{"" if x["applied"] else " muted"}">{mark}</div><div class="why">{esc(x["reason"])}{ev_s}</div></td>')
+            rows.append(f'<tr><th class="iname">{"가점" if a["value"] > 0 else "감점"} · {esc(a["name"])}<div class="muted">{a["value"]:+d}점</div></th>{"".join(cells)}</tr>')
+        total = "".join(
+            f'<td><div class="sc">{ev["totalScore"]}점<span class="max"> · {ev["grade"]}등급</span></div>'
+            f'<div class="why">기본 {ev["baseScore"]} / 100 + 가감점 {ev["adjustTotal"]:+d} (0~100점) · 잠정 점수 포함</div></td>'
+            for _, ev in variants
+        )
+        rows.append(f'<tr class="sum"><th class="iname">총점</th>{total}</tr>')
+        return f'<table class="items"><thead><tr><th>평가항목</th>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
     total = "".join(
         f'<td><div class="sc">{ev["totalScore"]}점<span class="max"> · {ev["grade"]}등급 (100점 환산)</span></div>'
         f'<div class="why">원점수 {ev["textScore"]} / {ev["textMax"]} · 음성 전용 항목 {voice_total}점{na_note(ev)} 제외</div></td>'
@@ -535,8 +790,28 @@ def full_report(ev: dict) -> str:
     ) or '<li class="muted">(없음)</li>'
     h = ev["handoffReview"]
     warn = "".join(f"<li>{esc(w)}</li>" for w in ev["warnings"])
+    excel = ""
+    if ev.get("format") == "excel":
+        st = ev["satisfaction"]
+        jr = "".join(
+            f'<li><b>{c["code"]} {esc(c["judgment"])}</b>'
+            + (f' <span class="muted">(AI {esc(c["aiJudgment"])} → 규칙으로 고침)</span>' if c["aiJudgment"] != c["judgment"] else "")
+            + f' {esc(c["reason"])}'
+            + (f' <span class="muted">(#{", #".join(map(str, c["evidenceSeqs"]))})</span>' if c["evidenceSeqs"] else "")
+            + "</li>"
+            for c in st["judgments"]
+        )
+        er = "".join(f'<li><b>{esc(e["code"])}</b> {esc(e["reason"])}</li>' for e in st["expectations"]) or '<li class="muted">(없음)</li>'
+        rv = "".join(f'<li><b>{esc(n["item"])}</b> {esc(n["note"])}</li>' for n in ev["reviewNotes"]) or '<li class="muted">(없음)</li>'
+        excel = f"""<div class="cols">
+<div><h4>📞 통화 만족도 판정 근거 (C1~C6)</h4><p><b>{st["score"]}점</b> — {esc(st["explain"])}</p><ul>{jr}</ul>
+<h4>✨ 기대 이상 요소</h4><ul>{er}</ul></div>
+<div><h4>🎧 평가자 확인 필요</h4><ul>{rv}</ul>
+<h4>🗣 습관어 피드백 (무감점)</h4><p>{esc(ev.get("habitFeedback") or "(없음)")}</p></div>
+</div>"""
     return f"""<div class="report">
 <p class="summary">💬 {esc(ev["oneLineSummary"])}</p>
+{excel}
 <div class="cols">
 <div><h4>👍 잘한 점</h4><ul>{gp}</ul></div>
 <div><h4>🛠 개선할 점</h4><ul>{im}</ul></div>
@@ -599,6 +874,16 @@ def render(models: emo.Models, results: list[dict], created: datetime, model: st
     rb = results[0]["variants"][0][1]["rubric"]
     text_max = sum(lv[0] for _, lv in rb["items"])
     na_line = f" {'·'.join(rb['na'])}이(가) '해당 없음'이면 그 배점을 빼고 환산합니다." if rb["na"] else ""
+    if rb.get("format") == "excel":
+        score_line = (
+            f"엑셀 평가표: 기본 {len(rb['items'])}항목(100점) + 가점·감점 {len(rb['adjustments'])}개, 0~100점. "
+            "통화 만족도는 C1~C6 판정으로 프로그램이 계산하고, 음성과 전달력은 7점 잠정이에요(음성 확인 후 확정)."
+        )
+    else:
+        score_line = (
+            f"평가표 {len(rb['items']) + len(rb['voice'])}항목 중 글로 채점하는 {len(rb['items'])}항목({text_max}점)을 채점해 100점으로 환산합니다. "
+            f"음성 전용 {len(rb['voice'])}항목은 '음성 분석 필요'로 둡니다.{na_line}"
+        )
     extra_css = """
 .badges { display:flex; gap:12px; flex-wrap:wrap; margin:8px 0; }
 .badge-box { border:1px solid var(--line); border-radius:10px; padding:10px 16px; min-width:180px; }
@@ -628,7 +913,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 <style>{emo.report_css()}{extra_css}</style></head><body>
 <h1>판도라 평가 리포트 시험</h1>
 <p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 <b>{esc(rb["name"])}</b> (pandora-local/rubrics/{esc(rb["name"])}/) · 고객사 예시 {f"fewshot/clients/{esc(client_name)}.md" if client_name else "없음"}<br>
-평가표 {len(rb["items"]) + len(rb["voice"])}항목 중 글로 채점하는 {len(rb["items"])}항목({text_max}점)을 채점해 100점으로 환산합니다. 음성 전용 {len(rb["voice"])}항목은 '음성 분석 필요'로 둡니다.{na_line}<br>
+{score_line}<br>
 감정 그래프: 44감정·11감정 모델 평균, 회색 점선은 페르소나온 실습 중 감정(참고).</p>
 {"".join(sections)}
 </body></html>"""
@@ -636,7 +921,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 
 # ---------- 웹 리포트 연결 (DB 저장) ----------
 # 쉬운 설명: 웹 리포트 화면이 판도라 결과인지 알아보는 표시. 결과 모양을 바꾸면 숫자를 올립니다.
-PROMPT_VERSION = "pandora-3"  # 2: 감정이 바뀐 이유(turningPoints[].reason) · 3: 고객사별 평가표(meta.rubric)
+PROMPT_VERSION = "pandora-4"  # 2: 감정이 바뀐 이유(turningPoints[].reason) · 3: 고객사별 평가표(meta.rubric) · 4: 엑셀 평가표(가감점·통화 만족도)
 # 쉬운 설명: 판도라가 DB 에 저장해도 되는 차수 (개인 연습·관리자 미리보기). 실제 교육 차수는 기존 채점 그대로.
 PRACTICE_CLIENTS = ("__practice__", "__preview__")
 
@@ -794,7 +1079,7 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
         "handoffReview": ev["handoffReview"],
         "recommendation": {"item": ev["recommendation"]["item"], "reason": ev["recommendation"]["reason"]},
         "pandora": {
-            "version": 1,
+            "version": 2 if ev.get("format") == "excel" else 1,
             "items": [
                 {
                     "item": x["item"],
@@ -803,6 +1088,8 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
                     "score": x.get("score"),
                     "na": bool(x.get("na")),
                     "fixed": bool(x.get("fixed")),
+                    "provisional": bool(x.get("provisional")),
+                    "computed": bool(x.get("computed")),
                     "reason": x.get("reason", ""),
                     "evidenceSeqs": x.get("evidenceSeqs", []),
                 }
@@ -815,7 +1102,28 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
             "emotion": emotion,
             "meta": ev["meta"],
             "warnings": ev["warnings"],
+            **(excel_web_fields(ev) if ev.get("format") == "excel" else {}),
         },
+    }
+
+
+def excel_web_fields(ev: dict) -> dict:
+    """엑셀 평가표 결과만 가진 칸 (웹 리포트의 가감점 · 통화 만족도 판정 근거 · 평가자 확인 필요 · 습관어 피드백)."""
+    st = ev["satisfaction"]
+    return {
+        "format": "excel",
+        "baseScore": ev["baseScore"],
+        "adjustTotal": ev["adjustTotal"],
+        "adjustments": ev["adjustments"],
+        "satisfaction": {
+            "score": st["score"],
+            "explain": st["explain"],
+            "judgments": [{k: c[k] for k in ("code", "judgment", "aiJudgment", "reason", "evidenceSeqs")} for c in st["judgments"]],
+            "expectations": [{k: e[k] for k in ("code", "reason", "evidenceSeqs")} for e in st["expectations"]],
+            "caps": st["caps"],
+        },
+        "reviewNotes": ev["reviewNotes"],
+        "habitFeedback": ev.get("habitFeedback", ""),
     }
 
 

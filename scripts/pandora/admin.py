@@ -12,12 +12,16 @@
 #     평가표는 pandora-local/rubrics/<이름>/평가표.md + 예시.md. 저장할 때마다 이전 내용을 pandora-local/backups/ 에 남깁니다.
 #     평가표의 항목 이름·점수 단계는 평가표.md 맨 아래 '채점 항목 표'에서 읽으므로 코드는 안 고쳐도 됩니다(저장할 때 표를 검사).
 #     고객사 ↔ 평가표 연결은 settings.json 의 clientRubrics 에 저장합니다.
+#     엑셀 평가표(rubrics/<이름>/평가표.xlsx)는 [엑셀 평가표 올리기]로 넣고, 화면에서는 읽기 전용(AI에게 보내는 글 미리보기·검사 결과)입니다.
+#     엑셀을 고친 뒤 [엑셀 바꾸기]로 다시 올리면 검사 후 바꾸고, 예전 엑셀은 backups/ 에 남깁니다.
 #   - 삭제는 완전히 지우지 않고 pandora-local/backups/삭제됨/ 으로 옮깁니다(되살리려면 그 폴더에서 다시 옮기면 됨).
 #     고객사가 쓰고 있거나 기본 평가표인 평가표는 삭제를 막습니다.
 #   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
 # =====================
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
 import shutil
@@ -151,6 +155,34 @@ def backup(path: Path, label: str) -> Path | None:
     return out
 
 
+def backup_file(path: Path, label: str) -> Path | None:
+    """(엑셀처럼 글이 아닌 파일) 바꾸기 전에 원래 파일을 backups/ 에 그대로 복사."""
+    if not path.exists():
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    out = BACKUP_DIR / f"{label}-{datetime.now():%Y%m%d-%H%M%S}{path.suffix}"
+    shutil.copy2(path, out)
+    return out
+
+
+# 쉬운 설명: 엑셀 평가표 올리기 크기 한도 (대표님 평가표는 약 0.1MB)
+MAX_XLSX_BYTES = 20 * 1024 * 1024
+
+
+def excel_check(name: str) -> dict:
+    """엑셀 평가표 검사 결과 (관리 페이지 표시용): 항목·가감점·문제·AI에게 보내는 글 길이."""
+    x = ev.xr.load_excel_rubric(ev.RUBRICS_DIR / name / ev.RUBRIC_XLSX)
+    return {
+        "items": [{"name": n, "levels": lv} for n, lv in x.get("allItems", [])],
+        "adjustments": x.get("adjustments", []),
+        "errors": x["errors"],
+        "warnings": x["warnings"],
+        "chars": len(x.get("text") or "") + len(x.get("examples") or ""),
+        "text": x.get("text") or "",
+        "examples": x.get("examples") or "",
+    }
+
+
 def move_to_trash(path: Path, label: str) -> Path:
     """삭제 = backups/삭제됨/ 으로 옮기기 (실수해도 되살릴 수 있게)."""
     trash = BACKUP_DIR / "삭제됨"
@@ -219,6 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                     "emotionModels": [{"key": m["key"], "short": m["short"], "about": m["about"]} for m in ev.emo.MODELS],
                     "clients": list_clients(),
                     "rubrics": ev.list_rubrics(),
+                    "rubricFormats": {r: ev.rubric_format(r) for r in ev.list_rubrics()},
                     "reports": list_reports(),
                     "job": job,
                     "watcher": {"running": watcher_running(), "log": watcher["log"][-60:]},
@@ -248,10 +281,29 @@ class Handler(BaseHTTPRequestHandler):
             name, part = (q.get("name") or [""])[0], (q.get("part") or ["rubric"])[0]
             if name not in ev.list_rubrics() or part not in RUBRIC_PARTS:
                 return self.send_json({"error": "없는 평가표"}, 404)
+            used_by = [c for c, r in ev.load_settings()["clientRubrics"].items() if r == name]
+            if ev.rubric_format(name) == "excel":
+                # 쉬운 설명: 엑셀 평가표는 읽기 전용 — AI에게 보내는 글(시트 원문)과 검사 결과를 보여 줌
+                chk = excel_check(name)
+                content = chk.pop("text") if part == "rubric" else chk["examples"]
+                chk.pop("examples")
+                return self.send_json({"name": name, "part": part, "format": "excel", "content": content, "usedBy": used_by, "check": chk})
             path = ev.RUBRICS_DIR / name / RUBRIC_PARTS[part]
             content = path.read_text(encoding="utf-8") if path.exists() else ""
-            used_by = [c for c, r in ev.load_settings()["clientRubrics"].items() if r == name]
-            return self.send_json({"name": name, "part": part, "content": content, "usedBy": used_by})
+            return self.send_json({"name": name, "part": part, "format": "md", "content": content, "usedBy": used_by})
+        if u.path == "/api/rubric-xlsx":
+            # 쉬운 설명: 엑셀 평가표 원본 내려받기
+            name = (q.get("name") or [""])[0]
+            path = ev.RUBRICS_DIR / name / ev.RUBRIC_XLSX
+            if name not in ev.list_rubrics() or not path.exists():
+                return self.send_json({"error": "엑셀 평가표가 없습니다."}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(f"{name}_평가표.xlsx"))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(path.read_bytes())
+            return
         m = re.match(r"^/reports/([0-9\-]+)/report\.html$", u.path)
         if m:
             path = REPORTS_DIR / m.group(1) / "report.html"
@@ -283,8 +335,16 @@ class Handler(BaseHTTPRequestHandler):
             rubric = str(body.get("defaultRubric", "")).strip()
             if rubric not in ev.list_rubrics():
                 return self.send_json({"error": "기본 평가표를 골라 주세요."}, 400)
+            reasoning = str(body.get("evalReasoning", "")).strip()
+            if reasoning not in ("", "none", "low", "medium", "high"):
+                return self.send_json({"error": "생각 깊이는 기본·none·low·medium·high 중에서 골라 주세요."}, 400)
             saved = save_settings_keep(
-                evalModel=model, emotionModels=emo_keys, defaultClient=client, defaultRubric=rubric, pseudonymize=bool(body.get("pseudonymize", True))
+                evalModel=model,
+                emotionModels=emo_keys,
+                defaultClient=client,
+                defaultRubric=rubric,
+                pseudonymize=bool(body.get("pseudonymize", True)),
+                evalReasoning=reasoning,
             )
             return self.send_json({"ok": True, "settings": saved})
 
@@ -312,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
             name, part = str(body.get("name", "")), str(body.get("part", ""))
             if name not in ev.list_rubrics() or part not in RUBRIC_PARTS:
                 return self.send_json({"error": "없는 평가표"}, 404)
+            if ev.rubric_format(name) == "excel":
+                return self.send_json({"error": "엑셀 평가표는 여기서 고칠 수 없어요. 엑셀 파일을 고친 뒤 [엑셀 올리기]로 바꿔 주세요."}, 400)
             content = str(body.get("content", ""))
             if part == "rubric" and not content.strip():
                 return self.send_json({"error": "빈 내용은 저장할 수 없습니다."}, 400)
@@ -341,7 +403,49 @@ class Handler(BaseHTTPRequestHandler):
             for f in RUBRIC_PARTS.values():
                 if (ev.RUBRICS_DIR / src / f).exists():
                     (dest / f).write_text((ev.RUBRICS_DIR / src / f).read_text(encoding="utf-8"), encoding="utf-8")
+            if (ev.RUBRICS_DIR / src / ev.RUBRIC_XLSX).exists():
+                shutil.copy2(ev.RUBRICS_DIR / src / ev.RUBRIC_XLSX, dest / ev.RUBRIC_XLSX)
             return self.send_json({"ok": True, "rubrics": ev.list_rubrics()})
+
+        if u.path == "/api/rubric-xlsx":
+            # 쉬운 설명: 엑셀 평가표 올리기 (새로 만들기 또는 바꾸기). 검사를 통과해야 저장하고, 바꿀 때는 예전 엑셀을 backups/ 에 남김
+            name = str(body.get("name", "")).strip()
+            if not NAME_RE.match(name):
+                return self.send_json({"error": "평가표 이름은 한글·영문·숫자·띄어쓰기·-·_ 로 40자 이내여야 합니다."}, 400)
+            try:
+                data = base64.b64decode(str(body.get("data", "")), validate=True)
+            except (ValueError, binascii.Error):
+                return self.send_json({"error": "파일을 읽지 못했습니다."}, 400)
+            if not data or len(data) > MAX_XLSX_BYTES:
+                return self.send_json({"error": "엑셀 파일이 비어 있거나 너무 큽니다(20MB 이하)."}, 400)
+            tmp = BACKUP_DIR / f"_upload-{datetime.now():%Y%m%d-%H%M%S}.xlsx"
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            try:
+                chk = ev.xr.load_excel_rubric(tmp)
+                if chk["errors"]:
+                    return self.send_json({"error": "엑셀 평가표를 확인해 주세요: " + " / ".join(chk["errors"])}, 400)
+                dest = ev.RUBRICS_DIR / name
+                existed = name in ev.list_rubrics()
+                dest.mkdir(parents=True, exist_ok=True)
+                saved_backup = backup_file(dest / ev.RUBRIC_XLSX, f"{name}-평가표")
+                shutil.copy2(tmp, dest / ev.RUBRIC_XLSX)
+            finally:
+                tmp.unlink(missing_ok=True)
+            note = []
+            if existed and (dest / ev.RUBRIC_FILE).exists():
+                note.append("이 폴더의 평가표.md 대신 엑셀을 써요")
+            return self.send_json(
+                {
+                    "ok": True,
+                    "rubrics": ev.list_rubrics(),
+                    "replaced": existed,
+                    "notes": note,
+                    "backup": str(saved_backup.relative_to(ev.LOCAL)) if saved_backup else None,
+                    "items": len(chk["allItems"]),
+                    "adjustments": len(chk["adjustments"]),
+                }
+            )
 
         if u.path == "/api/rubric-delete":
             # 쉬운 설명: 평가표 삭제. 고객사가 쓰고 있거나 기본 평가표면 막음. 지우면 backups/삭제됨/ 으로 옮김
@@ -563,6 +667,8 @@ details.help .step { font-weight:600; }
   <label class="row">감정 분석 <span class="checks" id="emoChecks"></span></label>
   <label class="row">기본 고객사 <select id="defaultClient"></select></label>
   <label class="row">기본 평가표 <span><select id="defaultRubric"></select> <span class="muted">고객사가 없거나 고객사에 평가표를 연결하지 않았을 때</span></span></label>
+  <label class="row">생각 깊이 <span><select id="evalReasoning"><option value="">모델 기본값</option><option value="none">none</option><option value="low">low (추천)</option><option value="medium">medium</option><option value="high">high</option></select>
+    <span class="muted">높일수록 점수가 덜 흔들리지만 느리고 비싸요 (12/22 시험: low 약 20초·흔들림 8점, high 약 2분 20초·3점)</span></span></label>
   <label class="row">가명처리 <span><label class="switch"><input type="checkbox" id="pseudonymize"> 채점 AI에 보내기 전에 이름·번호 등을 가리기</label> <span class="muted">(시험 단계 · '금식' 같은 말을 이름으로 착각할 수 있어요)</span></span></label>
   <div class="bar"><span class="msg" id="setMsg"></span><button class="primary" onclick="saveSettings()">설정 저장</button></div>
 </section>
@@ -586,13 +692,18 @@ details.help .step { font-weight:600; }
 <section>
   <h2>③ 평가표 <span class="muted">(평가표마다 짝 예시가 함께 있어요)</span></h2>
   <div class="split">
-    <div class="list"><div id="rubricList"></div><button onclick="newRubric()">+ 새 평가표</button></div>
+    <div class="list"><div id="rubricList"></div><button onclick="newRubric()">+ 새 평가표</button>
+      <button onclick="pickXlsx(null)">📊 엑셀 평가표 올리기</button>
+      <input type="file" id="xlsxFile" accept=".xlsx" hidden onchange="uploadXlsx(this)"></div>
     <div>
       <div class="muted" id="rubricTitle">왼쪽에서 평가표를 고르세요.</div>
       <div class="tabs"><button id="tab-rubric" onclick="openRubric(currentRubric, 'rubric')">평가표</button><button id="tab-examples" onclick="openRubric(currentRubric, 'examples')">짝 예시 (few-shot)</button></div>
       <div class="warn" id="rubricWarn" hidden>💡 맨 아래 <b>채점 항목 표</b>(```채점항목 … ```)가 실제 채점 항목·점수 단계예요. 항목 이름이나 점수를 바꾸면 이 표도 같이 고치세요. 저장할 때 표가 틀렸으면 알려 드리고 저장하지 않아요. 짝 예시의 항목 이름도 표와 맞춰 주세요.</div>
+      <div class="warn" id="xlsxWarn" hidden></div>
       <textarea id="docText" disabled></textarea>
       <div class="bar"><span class="msg" id="docMsg"></span>
+        <a id="xlsxDown" hidden><button>엑셀 내려받기</button></a>
+        <button onclick="pickXlsx(currentRubric)" id="xlsxReplace" hidden>엑셀 바꾸기</button>
         <button onclick="deleteRubric()" id="delRubricBtn" class="danger" disabled>평가표 삭제</button>
         <button onclick="openRubric(currentRubric, currentPart)" id="docRevert" disabled>되돌리기</button>
         <button class="primary" onclick="saveRubric()" id="docSave" disabled>저장</button></div>
@@ -639,7 +750,7 @@ function showRunRubric() { $('runRubric').textContent = '→ 평가표: ' + rubr
 function renderRubrics() {
   const box = $('rubricList'); box.innerHTML = '';
   for (const r of state.rubrics) {
-    const b = document.createElement('button'); b.textContent = r; if (r === currentRubric) b.className = 'on';
+    const b = document.createElement('button'); b.textContent = ((state.rubricFormats || {})[r] === 'excel' ? '📊 ' : '') + r; if (r === currentRubric) b.className = 'on';
     b.onclick = () => openRubric(r, 'rubric'); box.appendChild(b);
   }
   fillRubricSelect($('defaultRubric'), state.settings.defaultRubric);
@@ -679,6 +790,7 @@ async function load() {
   state = await api('/api/state');
   $('evalModel').value = state.settings.evalModel;
   $('pseudonymize').checked = state.settings.pseudonymize !== false;
+  $('evalReasoning').value = state.settings.evalReasoning || '';
   $('evalModels').innerHTML = state.knownEvalModels.map((m) => '<option value="' + m + '">').join('');
   $('emoChecks').innerHTML = state.emotionModels.map((m) =>
     '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
@@ -690,12 +802,44 @@ async function openRubric(name, part) {
   if (!name) return;
   try {
     const r = await api('/api/rubric?name=' + encodeURIComponent(name) + '&part=' + part);
-    currentRubric = name; currentPart = part; $('docText').value = r.content; $('docText').disabled = false;
-    $('docSave').disabled = false; $('docRevert').disabled = false; $('delRubricBtn').disabled = false;
-    $('rubricWarn').hidden = false;
+    const xl = r.format === 'excel';
+    currentRubric = name; currentPart = part; $('docText').value = r.content; $('docText').disabled = false; $('docText').readOnly = xl;
+    $('docSave').disabled = xl; $('docRevert').disabled = xl; $('delRubricBtn').disabled = false;
+    $('rubricWarn').hidden = xl; $('xlsxWarn').hidden = !xl; $('xlsxDown').hidden = !xl; $('xlsxReplace').hidden = !xl;
+    $('tab-rubric').textContent = xl ? '평가표 시트 (AI에게 보내는 글)' : '평가표';
+    $('tab-examples').textContent = xl ? '판정 예시 시트' : '짝 예시 (few-shot)';
     $('tab-rubric').className = part === 'rubric' ? 'on' : ''; $('tab-examples').className = part === 'examples' ? 'on' : '';
-    $('rubricTitle').textContent = name + ' · ' + (part === 'rubric' ? '평가표.md' : '예시.md') + ' · 쓰는 고객사: ' + (r.usedBy.length ? r.usedBy.join(', ') : '없음') + (state.settings.defaultRubric === name ? ' (기본 평가표)' : '');
+    const file = xl ? '평가표.xlsx' : (part === 'rubric' ? '평가표.md' : '예시.md');
+    $('rubricTitle').textContent = name + ' · ' + file + ' · 쓰는 고객사: ' + (r.usedBy.length ? r.usedBy.join(', ') : '없음') + (state.settings.defaultRubric === name ? ' (기본 평가표)' : '');
+    if (xl) {
+      const c = r.check;
+      $('xlsxDown').href = '/api/rubric-xlsx?name=' + encodeURIComponent(name);
+      $('xlsxWarn').innerHTML = (c.errors.length ? '⚠️ <b>문제:</b> ' + c.errors.join(' / ') + '<br>' : '✅ 검사 통과 · ')
+        + '기본 ' + c.items.length + '항목(' + c.items.map((i) => i.name + ' ' + i.levels.join('/')).join(', ') + ')'
+        + ' · 가점·감점 ' + c.adjustments.length + '개(' + c.adjustments.map((a) => a.name + ' ' + (a.value > 0 ? '+' : '') + a.value + (a.voiceOnly ? ' · 음성 확인' : '')).join(', ') + ')'
+        + '<br>📄 엑셀 시트 4개를 원문 그대로 AI에게 보내요(약 ' + Math.round(c.chars / 1000) + '천 자). 여기서는 고칠 수 없어요 — 엑셀을 고친 뒤 <b>엑셀 바꾸기</b>로 올려 주세요.'
+        + '<br>통화 만족도는 C1~C6 판정으로 프로그램이 계산하고, 음성과 전달력은 7점 잠정, 불쾌 유발 언행은 음성 확인 전까지 적용하지 않아요.';
+    }
     flash('docMsg', '', true); renderRubrics();
+  } catch (e) { flash('docMsg', e.message, false); }
+}
+let xlsxTarget = null;
+function pickXlsx(name) { xlsxTarget = name; $('xlsxFile').value = ''; $('xlsxFile').click(); }
+async function uploadXlsx(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const guess = xlsxTarget || f.name.replace(/\.xlsx$/i, '').replace(/[^0-9A-Za-z가-힣 _\-]/g, '_').slice(0, 40);
+  const name = xlsxTarget || prompt('평가표 이름 (같은 이름이 있으면 그 평가표의 엑셀을 바꿔요)', guess);
+  if (!name) return;
+  if (xlsxTarget && !confirm("평가표 '" + name + "'의 엑셀을 '" + f.name + "'(으)로 바꿀까요?\n(예전 엑셀은 pandora-local/backups/ 에 남아요)")) return;
+  try {
+    flash('docMsg', '엑셀을 검사하는 중…', true);
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    const r = await api('/api/rubric-xlsx', { name: name.trim(), data: btoa(bin) });
+    state = await api('/api/state'); renderRubrics(); await openRubric(name.trim(), 'rubric');
+    flash('docMsg', (r.replaced ? '엑셀을 바꿨어요' : '엑셀 평가표를 만들었어요') + ' · 기본 ' + r.items + '항목, 가점·감점 ' + r.adjustments + '개'
+      + (r.backup ? ' · 예전 엑셀 백업: ' + r.backup : '') + (r.notes.length ? ' · ' + r.notes.join(' ') : ''), true);
   } catch (e) { flash('docMsg', e.message, false); }
 }
 async function saveRubric() {
@@ -710,6 +854,7 @@ async function deleteRubric() {
     const r = await api('/api/rubric-delete', { name: currentRubric });
     state.rubrics = r.rubrics; currentRubric = null;
     $('docText').value = ''; $('docText').disabled = true; $('docSave').disabled = true; $('docRevert').disabled = true; $('delRubricBtn').disabled = true;
+    $('xlsxWarn').hidden = true; $('xlsxDown').hidden = true; $('xlsxReplace').hidden = true;
     $('rubricTitle').textContent = '왼쪽에서 평가표를 고르세요.'; renderRubrics();
     flash('docMsg', '삭제했어요 · 옮긴 곳: ' + r.movedTo, true);
   } catch (e) { flash('docMsg', e.message, false); }
@@ -739,7 +884,7 @@ async function newRubric() {
 async function saveSettings() {
   try {
     const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
-    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, defaultRubric: $('defaultRubric').value, pseudonymize: $('pseudonymize').checked });
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, defaultRubric: $('defaultRubric').value, pseudonymize: $('pseudonymize').checked, evalReasoning: $('evalReasoning').value });
     state.settings = r.settings; flash('setMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('setMsg', e.message, false); }
 }

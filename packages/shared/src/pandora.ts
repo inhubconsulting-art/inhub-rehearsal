@@ -19,8 +19,34 @@ export interface PandoraItem {
   na: boolean;
   /** AI가 단계에 없는 점수를 줘서 가까운 단계로 고친 경우 */
   fixed: boolean;
+  /** (엑셀 평가표) 음성 확인 전 잠정 점수 (예: 음성과 전달력 7점, 맞이인사 성명 잠정 인정) */
+  provisional?: boolean;
+  /** (엑셀 평가표) AI 판정으로 프로그램이 계산한 점수 (통화 만족도) */
+  computed?: boolean;
   reason: string;
   evidenceSeqs: number[];
+}
+
+/** (엑셀 평가표) 가점·감점 한 줄 */
+export interface PandoraAdjustment {
+  name: string;
+  /** 가점이면 +, 감점이면 − (예: 3, -2) */
+  value: number;
+  applied: boolean;
+  /** 음성으로만 확인할 수 있어 전사문으로는 적용하지 않는 사유 (예: 불쾌 유발 언행) */
+  voiceOnly: boolean;
+  reason: string;
+  evidenceSeqs: number[];
+}
+
+/** (엑셀 평가표) 통화 만족도 판정 근거: C1~C6 O·△·X, 기대 이상 요소 E1~E5, 상한 */
+export interface PandoraSatisfaction {
+  score: number;
+  /** 계산 과정 한 줄 (예: "미충족 1개 → 7점 · … → 최종 7점") */
+  explain: string;
+  judgments: { code: string; judgment: "O" | "△" | "X"; aiJudgment: string; reason: string; evidenceSeqs: number[] }[];
+  expectations: { code: string; reason: string; evidenceSeqs: number[] }[];
+  caps: { max: number; reason: string }[];
 }
 
 export interface PandoraEmotionTurn {
@@ -64,6 +90,16 @@ export interface PandoraBlock {
   /** rubric: 채점에 쓴 평가표 이름 (예: "안산도시공사"). 2026-12-18 이전 결과에는 없음 */
   meta: { model?: string; client?: string | null; rubric?: string; seconds?: number };
   warnings: string[];
+  /** 'excel' 이면 엑셀 평가표 결과(version 2): 기본 100점 + 가감점, 아래 칸이 있음. 없으면 md 평가표(100점 환산) */
+  format?: "excel";
+  baseScore?: number;
+  adjustTotal?: number;
+  adjustments?: PandoraAdjustment[];
+  satisfaction?: PandoraSatisfaction;
+  /** 평가자가 원음·음성으로 확인해야 할 부분 */
+  reviewNotes?: { item: string; note: string }[];
+  /** 습관어 피드백 (무감점) */
+  habitFeedback?: string;
 }
 
 /** 평가 결과에서 판도라 칸을 꺼냄 (기존 채점 결과면 null) */
