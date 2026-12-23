@@ -6,9 +6,13 @@
  * 리뷰 포인트: 아래 순서가 운영 기준과 맞는지 확인하세요.
  *  1) 고객이 연결·이관을 받아들임 → 끝내지 않고 '연결 대기'로 표시 (수강생이 연결·이관 버튼으로 인계 메모를 남기고 마침)
  *  2) 고객이 마무리 인사를 함 → 종료 (용건에 답을 들었으면 '문제 해결', 아니면 '고객이 대화를 끝냄')
- *  2-1) 고객 감정이 '매우 화남'(4)이고 수강생이 4번 이상 말함 → '고객이 대화를 끝냄'으로 바로 종료
+ *  2-1) 고객 감정이 '매우 화남'(4)이고 수강생이 4번 이상 말함 → 바로 끊지 않고 '경고 한 번 → 끊기' (2026-12-23 사용자 결정)
+ *       ① 경고: 고객이 "한 번만 더 그런 식으로 대충 대답하시면 끊을 거예요"처럼 경고 (이 답변에서는 끝내지 않음)
+ *       ② 다음 상담원 말이 진심 어린 사과 + 구체적인 해결책이 아니면(여전히 '매우 화남') → 고객이 "정말 무책임하시네요.
+ *          끊겠습니다"처럼 끊는 말을 하고 '고객이 대화를 끝냄'으로 종료. 누그러졌으면 대화 계속, 경고는 처음부터 다시.
  *       (4번 전에는 '매우 화남'이어도 참음: 첫마디 한 번에 끝나지 않고 만회할 기회를 줌.
- *        용건 해결 없이 화가 나서 끊으려는 2)의 경우도 4번 전에는 끝내지 않음)
+ *        화가 난 고객(화남 이상)이 용건 해결 없이 끊으려는 2)의 경우도 경고 단계 전에는 끝내지 않음.
+ *        경고 단계에서 AI 고객이 경고 대신 끊는 말을 해 버리면 그때는 끝냄 — "끊겠다" 해 놓고 이어지는 어색함 방지)
  *  3) 용건에 답이 다 나왔고 상담원이 마무리 인사를 함 → '문제 해결'로 종료
  *  4) 용건에 답이 다 나옴 → 처음이면 '마무리 신호' 시작, 신호 후 수강생이 2번 더 말해도 안 끝나면 '문제 해결'로 자동 종료
  *  5) 최대 턴 수 도달 → 종료
@@ -23,6 +27,31 @@ export const WRAP_UP_GRACE_TURNS = 2;
 /** 고객 감정이 '매우 화남'(최고 단계)이 되면 종료하되, 수강생이 최소 이만큼은 말한 뒤부터 적용 (첫마디 한 번에 끝나는 것 방지) */
 // 쉬운 설명: 고객이 극도로 화나면 실습이 끝납니다. 단, 상담원이 4번 말하기 전에는 참습니다(만회할 기회).
 export const RAGE_QUIT_MIN_LEARNER_TURNS = 4;
+
+/**
+ * 분노 경고 단계 (다음 고객 답변에 줄 안내).
+ *  none: 보통 / warn: '한 번 더 그러면 끊겠다' 경고 / final: 경고 뒤에도 그대로면 끊는 말을 하고 종료
+ */
+export type RageStage = "none" | "warn" | "final";
+
+/**
+ * 다음 고객 답변의 분노 경고 단계. DB 에 따로 저장하지 않고, 고객 말마다 저장된 감정으로 계산합니다.
+ * @param customerEmotions 지금까지 고객 말마다 판단된 감정 (오래된 순, 이번에 만들 답변 전까지)
+ * @param learnerTurns 지금까지 상담원이 말한 횟수
+ * @param startEmotion 고객 말이 아직 없을 때의 감정 (시나리오 시작 감정)
+ */
+// 쉬운 설명: 지금 '매우 화남'이고 상담원이 4번 이상 말했으면 경고 단계입니다. 바로 앞 고객 말도 이미 그 상태에서
+//   나왔다면(= 그때 경고를 했음) 이번이 마지막(final) 단계입니다. 고객이 누그러지면 자연히 none 으로 돌아갑니다.
+export function rageStageFor(customerEmotions: (number | null | undefined)[], learnerTurns: number, startEmotion: number): RageStage {
+  const last = customerEmotions.at(-1) ?? startEmotion;
+  if (last < MAX_EMOTION || learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS) return "none";
+  const before = customerEmotions.length >= 2 ? customerEmotions.at(-2) : null;
+  if (before != null && before >= MAX_EMOTION && learnerTurns - 1 >= RAGE_QUIT_MIN_LEARNER_TURNS) return "final";
+  return "warn";
+}
+
+/** 이 감정 이상인 고객은 경고 없이 대화를 끝내지 않음 ('화남') */
+export const ANGRY_EMOTION = 3;
 
 export interface TurnOutcome {
   endReason: EndReason | null;
@@ -42,6 +71,8 @@ export function decideTurnOutcome(input: {
   maxTurns: number;
   /** 이미 연결·이관을 마쳤거나 대기 중인지 */
   handoffStatus: "pending" | "done" | null | undefined;
+  /** 방금 판단한 고객 답변을 만들 때 준 분노 경고 단계 (rageStageFor). 없으면 none */
+  rageStage?: RageStage;
 }): TurnOutcome {
   const { state } = input;
   const out: TurnOutcome = { endReason: null, startWrapUp: false, handoffPending: false };
@@ -50,14 +81,18 @@ export function decideTurnOutcome(input: {
     out.handoffPending = input.handoffStatus !== "pending";
     return out;
   }
+  const rage = input.rageStage ?? "none";
   // 쉬운 설명: 용건 해결 없이 화가 나서 끊으려 해도, 상담원이 4번 말하기 전이면 끝내지 않고 대화를 이어 갑니다(만회할 기회).
   const tooEarlyToLeave = !state.resolved && input.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS;
-  if (state.endConversation && !tooEarlyToLeave) {
+  // 쉬운 설명: 화난 고객(화남 이상)은 경고 단계 전에는 용건 해결 없이 끊지 않습니다.
+  //   경고 단계(warn)에서 AI 고객이 경고 대신 실제로 끊는 말을 해 버렸다면, 어색하게 이어 가지 않고 끝냅니다.
+  const mustWarnFirst = !state.resolved && state.emotion >= ANGRY_EMOTION && rage === "none";
+  if (state.endConversation && !tooEarlyToLeave && !mustWarnFirst) {
     out.endReason = state.resolved ? "resolved" : "customer_left";
     return out;
   }
-  // 쉬운 설명: 고객이 '매우 화남'이고 상담원이 이미 4번 이상 말했으면, 고객이 끊은 것으로 보고 바로 종료합니다.
-  if (state.emotion >= MAX_EMOTION && input.learnerTurns >= RAGE_QUIT_MIN_LEARNER_TURNS) {
+  // 쉬운 설명: 경고까지 했는데 상담원의 다음 말 뒤에도 여전히 '매우 화남'이면, 고객이 끊는 말을 했으므로 종료합니다.
+  if (rage === "final" && state.emotion >= MAX_EMOTION) {
     out.endReason = "customer_left";
     return out;
   }

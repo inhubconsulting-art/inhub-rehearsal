@@ -8,8 +8,9 @@
  *     종료 규칙은 텍스트와 같은 packages/shared/src/flow.ts 를 씁니다. 고객 용건이 다 처리되면 통화 중인 AI 고객에게
  *     '이제 인사하고 끝내세요' 메시지를 보내고, 고객이 연결을 받아들이면 수강생 화면에 연결·이관 안내를 띄웁니다.
  *     고객 감정 단계가 바뀌면 AI 고객에게 '지금 감정'(단계별 말투·행동) 메시지를 보냅니다.
- * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 5초 기다렸다 끊기, 10분간 아무 말 없으면 '중단'으로
- *         정리)이 운영 기준과 맞는지 확인하세요.
+ *     '매우 화남'이 이어지면 다음 고객 말에 '경고 한 번 → 끊는 말' 안내를 보내고, 끊는 말 뒤에도 그대로면 종료합니다(flow.ts).
+ * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 마지막 말이 다 들릴 만큼 기다렸다 끊기,
+ *         10분간 아무 말 없으면 '중단'으로 정리)이 운영 기준과 맞는지 확인하세요.
  * =====================
  */
 import WebSocket from "ws";
@@ -17,6 +18,8 @@ import {
   buildEmotionDirective,
   decideTurnOutcome,
   EVENT_TYPES,
+  rageStageFor,
+  type RageStage,
   WRAP_UP_DIRECTIVE,
   type CohortRow,
   type ScenarioContent,
@@ -56,6 +59,10 @@ class SidebandSession {
   private openSegment: { start_ms: number; during_ai: boolean } | null = null;
   /** 지금 AI 고객이 답을 만들고 있는 중인지 (끼어들기 판단용) */
   private aiResponding = false;
+  /** AI 고객이 이번 답을 시작한 시각 (마지막 말이 다 재생될 때까지 기다리는 계산용) */
+  private responseStartedAt = 0;
+  /** 다음 고객 말을 만들 때 보낸 분노 경고 단계 (그 말을 판단할 때 종료 여부에 씀) */
+  private rageSent: RageStage = "none";
   private segmentsSaving: Promise<void> | null = null;
   /** 마무리 신호를 준 시각과 그 뒤 수강생 발화 수 */
   private resolvedAt: string | null;
@@ -150,6 +157,7 @@ class SidebandSession {
         break;
       case "response.created":
         this.aiResponding = true;
+        this.responseStartedAt = Date.now();
         break;
 
       case "input_audio_buffer.committed":
@@ -228,10 +236,18 @@ class SidebandSession {
 
     await this.enqueue(async () => {
       await appendMessage(this.session.id, "customer", text);
-      const lines = (await getMessages(this.session.id)).map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
+      const msgs = await getMessages(this.session.id);
+      const lines = msgs.map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
       const { state, usage } = await classifyCustomerState(this.content, lines, this.emotion);
-      // 쉬운 설명: 감정 단계가 바뀌었으면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동)을 알려 줍니다.
-      if (state.emotion !== this.emotion) this.sendSystem(buildEmotionDirective(state.emotion, { voice: true }));
+      // 쉬운 설명: 분노 경고 단계. 방금 고객 말은 지난번에 보낸 단계(rageUsed)로 만들어졌고, 다음 고객 말에 줄 단계(rageNext)를 새로 계산합니다.
+      const rageUsed = this.rageSent;
+      const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion).slice(0, -1); // 방금 말(감정 아직 없음) 제외
+      const rageNext = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion);
+      // 쉬운 설명: 감정 단계가 바뀌었거나 경고·끊는 말 단계면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동·경고)을 알려 줍니다.
+      if (state.emotion !== this.emotion || rageNext !== "none") {
+        this.sendSystem(buildEmotionDirective(state.emotion, { voice: true, rage: rageNext }));
+      }
+      this.rageSent = rageNext;
       this.emotion = state.emotion;
       await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
       await addUsage(this.session.id, usage);
@@ -244,6 +260,7 @@ class SidebandSession {
         learnerTurns: this.learnerTurns,
         maxTurns: this.content.maxTurns,
         handoffStatus: this.handoffStatus,
+        rageStage: rageUsed,
       });
       if (outcome.startWrapUp) {
         this.resolvedAt = new Date().toISOString();
@@ -258,7 +275,7 @@ class SidebandSession {
           .eq("id", this.session.id)
           .then(() => {}, () => {});
       }
-      if (outcome.endReason) this.scheduleFinish(outcome.endReason);
+      if (outcome.endReason) this.scheduleFinish(outcome.endReason, text);
     });
   }
 
@@ -275,10 +292,14 @@ class SidebandSession {
   }
 
   /** 고객의 마지막 말이 다 재생되도록 잠시 기다렸다가 종료 */
-  private scheduleFinish(reason: string) {
+  private scheduleFinish(reason: string, lastText = "") {
     if (this.endTimer) return;
-    // 쉬운 설명: 고객의 마지막 말이 다 들리도록 5초 뒤에 끊습니다.
-    this.endTimer = setTimeout(() => void this.finish(reason), 5000);
+    // 쉬운 설명: 고객의 마지막 말(예: "정말 무책임하시네요. 끊겠습니다.")이 다 들린 뒤 끊습니다.
+    //   목소리는 글자가 다 만들어진 뒤에도 재생이 이어지므로, 말을 시작한 시각 + 글자 수 × 약 0.18초 + 여유 2초까지 기다립니다.
+    //   (최소 5초, 최대 20초)
+    const playEnd = this.responseStartedAt + lastText.length * 180 + 2000;
+    const wait = Math.min(20000, Math.max(5000, playEnd - Date.now()));
+    this.endTimer = setTimeout(() => void this.finish(reason), wait);
   }
 
   async finish(reason: string) {

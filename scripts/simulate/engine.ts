@@ -22,6 +22,7 @@ import {
   clampEmotion,
   CustomerStateSchema,
   decideTurnOutcome,
+  rageStageFor,
   EvaluationResultSchema,
   gradeFromScore,
   PROMPT_VERSION,
@@ -257,9 +258,12 @@ export async function runSession(args: {
       const history = [...messages];
       const input = history.map((m) => ({ role: m.role === "learner" ? ("user" as const) : ("assistant" as const), content: m.content }));
       const learnerTurns = history.filter((m) => m.role === "learner").length;
+      // 서비스와 같음: 고객 말마다 판단된 감정(emotionPath 의 첫 값은 시작 감정이라 제외)으로 분노 경고 단계 계산
+      const rage = rageStageFor(rec.emotionPath.slice(1), learnerTurns, currentEmotion ?? content.persona.initialEmotion);
+      if (rage !== "none") t.flags.push(`rage:${rage}`);
       const instructions =
         buildCustomerInstructions(content, "text") +
-        buildTurnDirectives({ emotion: currentEmotion ?? content.persona.initialEmotion, wrapUp: resolvedAtMs != null, learnerTurns });
+        buildTurnDirectives({ emotion: currentEmotion ?? content.persona.initialEmotion, wrapUp: resolvedAtMs != null, learnerTurns, rage });
       const learnerTurnsSinceWrapUp =
         resolvedAtMs != null ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > startedAtMs + resolvedAtMs!).length : 0;
       t.learnerTurns = learnerTurns;
@@ -338,6 +342,7 @@ export async function runSession(args: {
         learnerTurns,
         maxTurns: content.maxTurns,
         handoffStatus: rec.handoff?.status,
+        rageStage: rage,
       });
       t.outcome = outcome;
       // 서비스는 판단이 끝난 시각(now)을 resolved_at 으로 기록 → 판단 응답 시간만큼 뒤

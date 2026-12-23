@@ -11,6 +11,7 @@
  *         '텍스트로 전환'(L-23)이 있는지 확인하세요.
  *         음성은 실시간 방식입니다: 연결되면 그냥 말하고, 말을 멈추면 고객이 답합니다. [음소거]로 내 마이크만 잠깐 끌 수
  *         있습니다. 서버 판단으로 대화가 끝나면(고객이 끊음 등) 이유 안내 카드를 3.5초 보여 준 뒤 리포트로 이동합니다.
+ *         음성은 고객의 마지막 말(예: "끊겠습니다")이 아직 나오는 중이면 다 들릴 때까지(최대 12초 더) 기다렸다 이동합니다.
  *         말풍선·종료 소식은 실시간 알림으로 받고, 알림이 안 올 때를 대비해 5초마다 DB를 직접 확인합니다(안전망).
  * =====================
  */
@@ -66,6 +67,8 @@ export function Conversation(props: {
   const endedRef = useRef(false);
   // 쉬운 설명: 서버 판단으로 대화가 끝났을 때(고객이 끊음, 용건 해결 등) 이유를 보여 주는 안내. 잠시 뒤 리포트로 이동합니다.
   const [endNotice, setEndNotice] = useState<string | null>(null);
+  /** 지금 AI 고객 목소리가 나오는 중인지 (음성 종료 때 마지막 말이 끝날 때까지 기다리는 데 씀) */
+  const customerSpeakingRef = useRef(false);
 
   const addLine = useCallback((l: ChatLine) => {
     setLines((prev) => (prev.some((p) => p.seq === l.seq) ? prev : [...prev, l].sort((a, b) => a.seq - b.seq)));
@@ -92,7 +95,10 @@ export function Conversation(props: {
       noticeShownRef.current = true;
       setEnding(true);
       setEndNotice(endNoticeText(reason, lastEmotion));
-      setTimeout(goReport, 3500);
+      // 쉬운 설명: 3.5초 안내 뒤, 음성 고객이 아직 말하는 중이면 그 말이 끝날 때까지(최대 12초 더) 기다렸다 리포트로 갑니다.
+      const giveUpAt = Date.now() + 3500 + 12000;
+      const tryGo = () => (customerSpeakingRef.current && Date.now() < giveUpAt ? setTimeout(tryGo, 300) : goReport());
+      setTimeout(tryGo, 3500);
     },
     [goReport],
   );
@@ -251,6 +257,9 @@ export function Conversation(props: {
 
   // ───── 음성 모드 ─────
   const voice = useVoiceCall(sessionId, mode === "voice");
+  useEffect(() => {
+    customerSpeakingRef.current = voice.customerSpeaking;
+  }, [voice.customerSpeaking]);
 
   // 쉬운 설명: 말하는 동안 보이던 '임시 말풍선'이 말이 끝나면 지워지는데, 서버에 저장된 '확정 말풍선'은 조금 뒤에
   //   들어옵니다. 그 사이 말풍선이 사라졌다 생기는 깜빡임을 없애려고, 확정 말풍선이 들어올 때까지(최대 6초)
