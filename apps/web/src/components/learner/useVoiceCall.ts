@@ -14,6 +14,7 @@
  * =====================
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { INTERRUPTED_DIRECTIVE } from "@inhub/shared";
 import { connectGemini, connectGptLive, type LiveConnection, type LiveHandlers } from "./liveVoiceClient";
 
 type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
@@ -68,7 +69,16 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
    */
   const connectLive = useCallback(
     async (cfg: { provider: "gpt-live" | "gemini"; gemini?: { url: string; model: string } }) => {
+      // 쉬운 설명: 끼어들기 상태. pending = 고객 말 도중에 수강생이 끼어듦(수강생 말 확정 전),
+      //   learnerDone = 그 수강생 말이 확정됨 → 다음 고객 말을 서버에 보낼 때 '끼어든 뒤'라고 알려 감정 판단에 반영.
+      let interrupt: "none" | "pending" | "learnerDone" = "none";
       const handlers: LiveHandlers = {
+        onInterrupted: () => {
+          if (interrupt !== "none") return;
+          interrupt = "pending";
+          // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (짧은 맞장구면 무시하라고 안내에 있음)
+          liveRef.current?.inject(INTERRUPTED_DIRECTIVE);
+        },
         onConnected: () => setState("connected"),
         onFailed: (msg) => {
           setState("failed");
@@ -80,12 +90,15 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
         onLearnerLive: setLiveLearner,
         onCustomerLive: setLiveCustomer,
         onFinal: (role, content) => {
+          if (role === "learner" && interrupt === "pending") interrupt = "learnerDone";
+          const afterInterruption = role === "customer" && interrupt === "learnerDone";
+          if (afterInterruption) interrupt = "none";
           turnChainRef.current = turnChainRef.current.then(async () => {
             try {
               const res = await fetch(`/api/sessions/${sessionId}/voice-turn`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ role, content }),
+                body: JSON.stringify({ role, content, afterInterruption }),
               });
               const j = (await res.json().catch(() => ({}))) as { directives?: string[]; error?: string };
               if (!res.ok) return console.warn("voice-turn failed", j.error);

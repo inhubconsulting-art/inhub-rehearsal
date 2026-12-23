@@ -24,6 +24,8 @@ export interface LiveHandlers {
   onCustomerLive(text: string): void;
   /** 확정된 말 한 마디 */
   onFinal(role: "learner" | "customer", text: string): void;
+  /** 고객이 말하는 도중에 수강생이 끼어듦 (감정 판단·AI 고객 반응에 씀) */
+  onInterrupted(): void;
 }
 
 export interface LiveConnection {
@@ -70,8 +72,11 @@ function createTurnBuffer(h: LiveHandlers, customerIdleMs: number) {
   };
   return {
     learnerDelta(d: string) {
-      // 늦게 도착한 자막이 아니라면, 고객이 말하는 중에 수강생이 말한 것 = 끼어들기 → 고객 말을 여기서 확정
-      if (!learnerFlushTimer && customer.trim()) flushCustomer();
+      // 늦게 도착한 자막이 아니라면, 고객이 말하는 중에 수강생이 말한 것 = 끼어들기 → 알리고, 고객 말을 여기서 확정
+      if (!learnerFlushTimer && customer.trim()) {
+        h.onInterrupted();
+        flushCustomer();
+      }
       learner += d;
       h.onLearnerLive(learner);
       h.onLearnerSpeaking(true);
@@ -333,6 +338,7 @@ export async function connectGemini(
       if (!sc) return;
       if (sc.inputTranscription?.text) buf.learnerDelta(sc.inputTranscription.text);
       if (sc.interrupted) {
+        h.onInterrupted();
         stopPlayback();
         buf.flushCustomer();
       }

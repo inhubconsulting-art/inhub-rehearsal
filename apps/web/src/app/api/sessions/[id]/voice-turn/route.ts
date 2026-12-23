@@ -9,12 +9,16 @@
  *         이 창구는 그 일을 웹 서버에서 똑같이 하는 것입니다(감정 판단·종료 규칙은 같은 공통 코드 사용).
  *         OpenAI 실시간 통화에는 쓰지 않습니다(두 번 저장되지 않도록 막아 둠).
  *         '매우 화남'이 이어지면 다음 고객 말에 '경고 → 끊는 말' 안내를 보내고, 끊는 말 뒤에도 그대로면 종료합니다(flow.ts).
+ *         브라우저가 '고객 말 도중에 수강생이 끼어든 뒤'라고 알려 주면(afterInterruption), 감정 판단 글에서 그 수강생 말 앞에
+ *         '[상담원이 고객 말을 끊고 말함]' 표시를 붙입니다(DB 원문은 그대로).
  * =====================
  */
 import { z } from "zod";
 import {
   buildEmotionDirective,
   decideTurnOutcome,
+  holdEmotionAfterInterruption,
+  markInterruptions,
   rageStageFor,
   speechProviderFor,
   WRAP_UP_DIRECTIVE,
@@ -40,6 +44,8 @@ export const maxDuration = 60;
 const Body = z.object({
   role: z.enum(["learner", "customer"]),
   content: z.string().trim().min(1).max(4000),
+  /** (고객 말일 때) 바로 앞 수강생 말이 고객 말 도중에 끼어든 것인지 */
+  afterInterruption: z.boolean().optional(),
 });
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -73,9 +79,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     // 쉬운 설명: 고객 말: 저장 → 감정 판단 → 종료 규칙. (worker 의 onCustomerUtterance 와 같은 순서)
     const customerMsg = await appendMessage(session.id, "customer", body.data.content);
     const history = await getMessages(session.id);
-    const lines: TranscriptLine[] = history.map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
+    // 쉬운 설명: 끼어든 뒤의 고객 말이면, 그 앞 수강생 말에 '말을 끊고 말함' 표시를 붙여 감정 판단에 반영합니다.
+    const interruptedSeq = body.data.afterInterruption
+      ? history.filter((m) => m.role === "learner" && m.seq < customerMsg.seq).at(-1)?.seq
+      : undefined;
+    const lines: TranscriptLine[] = markInterruptions(
+      history.map((m) => ({ seq: m.seq, role: m.role, content: m.content })),
+      interruptedSeq != null ? [interruptedSeq] : [],
+    );
     const prevEmotion = session.current_emotion ?? content.persona.initialEmotion;
     const { state, usage } = await classifyCustomerState(content, lines, prevEmotion);
+    // 쉬운 설명: 바로 앞 수강생 말이 끼어든 말이면, 이번 턴에는 감정을 직전보다 내리지 않습니다(flow.ts).
+    if (interruptedSeq != null) {
+      state.emotion = holdEmotionAfterInterruption(state.emotion, prevEmotion, history.find((m) => m.seq === interruptedSeq)?.content);
+    }
     await setCustomerEmotion(session.id, state.emotion);
     await addUsage(session.id, usage);
 
