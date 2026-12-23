@@ -10,11 +10,11 @@
  */
 import { COMPETENCY_LABELS, type ScenarioContent } from "./scenario";
 import { clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
-import { RAGE_QUIT_MIN_LEARNER_TURNS } from "./flow";
+import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./flow";
 
 /** 프롬프트 구조가 바뀌면 올린다. 평가 결과와 함께 저장되어 비교·회귀 테스트에 쓰인다. */
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
-export const PROMPT_VERSION = "2026-12-18.2";
+export const PROMPT_VERSION = "2026-12-23.1";
 
 export interface TranscriptLine {
   seq: number;
@@ -177,7 +177,7 @@ const EMOTION_BEHAVIOR: Record<number, string> = {
 - 행동: 새 정보를 더 묻지 않습니다. 절차 안내는 잘라내고, 대신 사과, 책임, 보상, 책임자 연결을 요구합니다.
   상황에 맞는 현실적인 압박을 씁니다(예: 관계 기관 민원, 해지, 녹취 확인, 담당자 이름 요구).
   상담원 요청에 협조를 거부하기도 합니다.
-  진심 어린 사과와 구체적인 해결책이 함께 나오기 전에는 누그러지지 않으며, 그런 말이 나오지 않으면 곧 대화를 끝냅니다.`,
+  진심 어린 사과와 구체적인 해결책이 함께 나오기 전에는 누그러지지 않으며, 그런 말이 나오지 않으면 곧 '끊겠다'고 경고합니다.`,
 };
 
 /**
@@ -205,38 +205,50 @@ function voiceActingList() {
     .join("\n");
 }
 
+// 쉬운 설명: 끊기 전 '경고 한 번 → 끊는 말' (2026-12-23 사용자 결정, flow.ts 의 RageStage).
+//   문장은 예시만 주고 AI 고객이 상황에 맞게 자기 말로 하게 합니다(매번 같은 문장이면 어색함).
+//   AI가 가장 잘 따르도록 감정 안내의 맨 끝에 '이번 답변 규칙'으로 붙입니다(시뮬레이터 시험에서 중간에 두면 경고를 빼먹음).
+const RAGE_WARN = `# 이번 답변 규칙 (꼭 지킬 것): 끊기 전 경고
+당신의 인내심이 거의 바닥났습니다. 이번 답변에서는 아직 대화를 끝내지 않습니다.
+- 상담원의 이번 말에 구체적인 해결책이나 진심 어린 사과가 있었다면: 경고하지 말고, 화가 조금 누그러진 채 대화를 이어 갑니다.
+- 그렇지 않다면: 불만을 한두 문장 말한 뒤, 답변의 마지막 문장은 반드시 경고로 끝냅니다(뜻: 다음에도 이렇게 답하면 전화를 끊음).
+  존댓말로 자연스럽게 말합니다. 예) "한 번만 더 그런 식으로 대충 대답하시면 그냥 끊을 거예요." / "또 확인만 하겠다고 하시면 저 그냥 끊겠습니다."
+  (예시는 참고만 하고 상황에 맞게 바꿔 말합니다. 마지막 문장을 질문이나 요구로 끝내지 않습니다)`;
+const RAGE_FINAL = `# 이번 답변 규칙 (꼭 지킬 것): 경고 뒤 마지막 기회
+당신은 이미 "한 번만 더 그러면 끊겠다"고 경고했습니다.
+- 상담원의 이번 말이 진심 어린 사과와 구체적인 해결책이 아니라면: 이번 답변에서 실망과 화를 담아 짧게 대화를 끝냅니다.
+  예) "정말 무책임하시네요. 끊겠습니다." (상황에 맞게 바꿔 말합니다. 질문이나 요구로 끝내지 않습니다)
+- 진심 어린 사과와 구체적인 해결책이 함께 있었다면: 끊지 말고, 화가 조금 누그러진 채 대화를 이어 갑니다.`;
+const NO_QUIT = `# 이번 답변 규칙 (꼭 지킬 것)
+아무리 화가 나도 이번 답변에서는 대화를 끝내지 않습니다. "끊겠습니다", "됐어요, 그만할게요"처럼 끊는 말은 하지 않고,
+불만과 요구를 말하며 대화를 이어 갑니다. (민원을 넣겠다는 말은 해도 되지만, 그 말로 대화를 끝내지는 않습니다)`;
+
 export function buildEmotionDirective(
   level: number,
-  opts?: { lastChance?: boolean; tooEarlyToLeave?: boolean; voice?: boolean },
+  opts?: { rage?: RageStage; tooEarlyToLeave?: boolean; voice?: boolean },
 ): string {
   const lv = clampEmotion(level);
+  // 쉬운 설명: 화가 났어도 경고 전에는 스스로 끊지 않게 합니다(NO_QUIT). 끊는 때는 경고 단계 안내(RAGE_WARN → RAGE_FINAL)를 따릅니다.
+  //   (대화 초반(tooEarlyToLeave)이어도 같은 NO_QUIT 규칙이라 따로 나누지 않음)
+  const rule = opts?.rage === "warn" ? RAGE_WARN : opts?.rage === "final" ? RAGE_FINAL : lv >= ANGRY_EMOTION ? NO_QUIT : "";
   return `# 지금 당신의 감정: ${EMOTION_LABELS[lv]} (0~4 중 ${lv})
 - 가장 먼저: 상담원의 이번 말에 반말(존댓말 사이에 섞인 반말 포함)이나 무례가 있으면, 무엇보다 먼저 그 말투부터 짚습니다.
 이 감정에 맞게 말하고 행동하세요. 앞의 성격·말투 설정보다 이 단계의 모습이 우선입니다.
-${EMOTION_BEHAVIOR[lv]}${opts?.voice ? `\n- 목소리: ${VOICE_ACTING[lv]}` : ""}${
-    opts?.lastChance
-      ? `\n- 당신의 인내심은 바닥났습니다. 상담원의 이번 말이 진심 어린 사과와 구체적인 해결책이 아니라면, 이번 답변에서 화를 내며 대화를 끝내는 말을 하세요(질문이나 요구로 끝내지 않습니다).`
-      : ""
-  }${
-    opts?.tooEarlyToLeave && lv >= 3
-      ? `\n- 아직 대화 초반입니다. 아무리 화가 나도 이번 답변에서는 대화를 끝내거나 "끊겠다"고 하지 말고, 불만과 요구를 말하며 대화를 이어 갑니다.`
-      : ""
-  }
+${EMOTION_BEHAVIOR[lv]}${opts?.voice ? `\n- 목소리: ${VOICE_ACTING[lv]}` : ""}
 - 어느 단계든 지킬 것:
   · 말을 시작하는 표현을 매번 바꿉니다. 여러 답변을 '아니', '근데', '그게' 같은 같은 말로 시작하지 않습니다.
-  · 같은 질문에 같은 취지의 답을 두 번 들었다면 더 캐묻지 않습니다. 화가 났으면 불만을 남긴 채 받아들이거나 대화를 끝냅니다.
-  · 민원·녹취·책임자 같은 압박은 한 대화에서 두 번까지만 말합니다. 두 번 말했는데 달라진 게 없으면 실제로 끝냅니다.`;
+  · 같은 질문에 같은 취지의 답을 두 번 들었다면 더 캐묻지 않습니다. 화가 났으면 불만을 남긴 채 받아들입니다.
+  · 민원·녹취·책임자 같은 압박은 한 대화에서 두 번까지만 말합니다. 두 번 말했는데 달라진 게 없으면 더 반복하지 말고 실망을 드러냅니다.${rule ? `\n\n${rule}` : ""}`;
 }
 
 /** 텍스트 모드: 매 턴 지시문 끝에 붙이는 진행 안내 (마무리 신호 + 지금 감정) */
 // 쉬운 설명: 텍스트 대화에서 AI 고객 지시문 뒤에 붙는 부분입니다. 실서비스와 시뮬레이터가 같은 함수를 씁니다.
-//   learnerTurns: 이번 수강생 메시지까지 포함한 수강생 발화 수. '매우 화남'이고 분노 종료 조건(flow.ts)에 걸릴 수 있는 턴이면
-//   고객에게 '이번이 마지막'이라고 알려, 실습이 끝날 때 고객의 마지막 말이 자연스러운 '끊는 말'이 되게 합니다.
-export function buildTurnDirectives(opts: { emotion: number; wrapUp: boolean; learnerTurns: number }): string {
-  //   반대로 아직 4번이 안 됐으면 '아직 끊지 말라'고 알려, 고객이 "끊겠습니다"라고 해 놓고 대화가 계속되는 어색함을 막습니다.
-  const lastChance = opts.emotion >= MAX_EMOTION && opts.learnerTurns >= RAGE_QUIT_MIN_LEARNER_TURNS;
+//   learnerTurns: 이번 수강생 메시지까지 포함한 수강생 발화 수. rage: 이번 답변의 분노 경고 단계(flow.ts rageStageFor).
+//   경고 단계면 '한 번 더 그러면 끊겠다' 경고를, 마지막 단계면 '끊는 말'을 하게 해 실습이 자연스럽게 끝나게 합니다.
+export function buildTurnDirectives(opts: { emotion: number; wrapUp: boolean; learnerTurns: number; rage?: RageStage }): string {
+  //   아직 4번이 안 됐으면 '아직 끊지 말라'고 알려, 고객이 "끊겠습니다"라고 해 놓고 대화가 계속되는 어색함을 막습니다.
   const tooEarlyToLeave = opts.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS;
-  return `${opts.wrapUp ? `\n\n${WRAP_UP_DIRECTIVE}` : ""}\n\n${buildEmotionDirective(opts.emotion, { lastChance, tooEarlyToLeave })}`;
+  return `${opts.wrapUp ? `\n\n${WRAP_UP_DIRECTIVE}` : ""}\n\n${buildEmotionDirective(opts.emotion, { rage: opts.rage, tooEarlyToLeave })}`;
 }
 
 export function formatTranscript(lines: TranscriptLine[]): string {

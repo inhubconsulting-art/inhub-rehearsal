@@ -8,12 +8,14 @@
  * 리뷰 포인트: 기존 OpenAI 실시간 방식은 상시 서버(worker, apps/worker/src/sideband.ts)가 같은 일을 합니다.
  *         이 창구는 그 일을 웹 서버에서 똑같이 하는 것입니다(감정 판단·종료 규칙은 같은 공통 코드 사용).
  *         OpenAI 실시간 통화에는 쓰지 않습니다(두 번 저장되지 않도록 막아 둠).
+ *         '매우 화남'이 이어지면 다음 고객 말에 '경고 → 끊는 말' 안내를 보내고, 끊는 말 뒤에도 그대로면 종료합니다(flow.ts).
  * =====================
  */
 import { z } from "zod";
 import {
   buildEmotionDirective,
   decideTurnOutcome,
+  rageStageFor,
   speechProviderFor,
   WRAP_UP_DIRECTIVE,
   type TranscriptLine,
@@ -77,11 +79,17 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     await setCustomerEmotion(session.id, state.emotion);
     await addUsage(session.id, usage);
 
-    // 쉬운 설명: AI 고객에게 전할 진행 안내 (감정이 바뀌었을 때, 마무리 단계가 시작될 때)
-    const directives: string[] = [];
-    if (state.emotion !== prevEmotion) directives.push(buildEmotionDirective(state.emotion, { voice: true }));
-
     const learnerTurns = history.filter((m) => m.role === "learner").length;
+    // 쉬운 설명: 분노 경고 단계. 방금 고객 말을 만들 때 쓴 단계(종료 판단용)와, 다음 고객 말에 줄 단계(안내용).
+    const earlier = history.filter((m) => m.role === "customer" && m.seq < customerMsg.seq).map((m) => m.emotion);
+    const rageUsed = rageStageFor(earlier, learnerTurns, content.persona.initialEmotion);
+    const rageNext = rageStageFor([...earlier, state.emotion], learnerTurns, content.persona.initialEmotion);
+
+    // 쉬운 설명: AI 고객에게 전할 진행 안내 (감정이 바뀌었을 때, 경고·끊는 말 단계일 때, 마무리 단계가 시작될 때)
+    const directives: string[] = [];
+    if (state.emotion !== prevEmotion || rageNext !== "none")
+      directives.push(buildEmotionDirective(state.emotion, { voice: true, rage: rageNext }));
+
     const learnerTurnsSinceWrapUp = session.resolved_at
       ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
       : 0;
@@ -92,6 +100,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       learnerTurns,
       maxTurns: content.maxTurns,
       handoffStatus: session.handoff?.status,
+      rageStage: rageUsed,
     });
     if (outcome.startWrapUp) {
       await adminClient().from("sessions").update({ resolved_at: new Date().toISOString() }).eq("id", session.id).then(() => {}, () => {});
