@@ -50,6 +50,19 @@ export function rageStageFor(customerEmotions: (number | null | undefined)[], le
   return "warn";
 }
 
+/**
+ * 끼어든 뒤에는 감정이 내려가지 않게 (음성 통화).
+ * 쉬운 설명: 수강생이 고객 말 도중에 끼어들었다면, 끼어들며 사과·안내를 했어도 이번 턴에는 감정을 직전보다 내리지 않습니다.
+ *   (판단 AI에게 '끼어들기' 표시와 '1단계 올리기' 규칙을 주지만 잘 안 따라서, 프로그램이 '내려가지 않음'만 확실히 지킴)
+ *   "네", "음"처럼 짧은 맞장구(글자 4자 이하)는 끼어들기로 보지 않습니다.
+ */
+export function holdEmotionAfterInterruption(emotion: number, prevEmotion: number, interruptingText: string | null | undefined): number {
+  if (!interruptingText) return emotion;
+  const core = interruptingText.replace(/[\s.,!?~…]/g, "");
+  if (core.length <= 4) return emotion;
+  return Math.max(emotion, prevEmotion);
+}
+
 /** 이 감정 이상인 고객은 경고 없이 대화를 끝내지 않음 ('화남') */
 export const ANGRY_EMOTION = 3;
 
