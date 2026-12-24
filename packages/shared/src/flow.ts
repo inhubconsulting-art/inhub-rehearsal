@@ -14,16 +14,15 @@
  *          (12/24) 고객이 실제로 끊는 말을 했을 때만 종료. 안 했으면 다음 답변에 끊는 말 안내를 다시 보냄.
  *       (4번 전에는 '매우 화남'이어도 참음: 첫마디 한 번에 끝나지 않고 만회할 기회를 줌.
  *        경고 단계에서 AI 고객이 경고 대신 끊는 말을 해 버리면 그때는 끝냄 — "끊겠다" 해 놓고 이어지는 어색함 방지)
- *  3) 용건에 답이 다 나왔고 상담원이 마무리 인사를 함 → '문제 해결'로 종료
- *  4) 용건에 답이 다 나옴 → 처음이면 '마무리 신호' 시작, 신호 후 수강생이 2번 더 말해도 안 끝나면 '문제 해결'로 자동 종료
- *  5) 최대 턴 수 도달 → 종료
+ *  3) 용건에 답이 다 나옴 → 처음이면 '마무리 신호' 시작 (AI 고객이 다음 답변에서 '해결됐다 + 인사'로 끝냄 → 2)로 종료)
+ *     (12/24 수정) 예전에는 신호 뒤 수강생이 2번 더 말하면 고객 인사 없이 자동 종료했고, 상담원 끝인사만 있어도 종료했습니다.
+ *     고객이 인사 없이 뚝 끊기는 문제가 있어 둘 다 없앴습니다. 이제 '해결' 종료는 고객이 마무리 말을 했을 때뿐입니다.
+ *  4) 최대 턴 수 도달 또는 제한 시간 → 종료 (최후의 안전장치)
  *  ※ 상담원 안내가 틀리거나 빠져도 고객은 모르므로 대화는 끝날 수 있고, 그 부분은 평가에서 감점됩니다.
  * =====================
  */
 import { MAX_EMOTION, type CustomerState, type EndReason } from "./emotion";
 
-/** 마무리 신호 뒤 수강생이 이만큼 더 말해도 안 끝나면 자동 종료 */
-export const WRAP_UP_GRACE_TURNS = 2;
 
 /** 고객 감정이 '매우 화남'(최고 단계)이 되면 종료하되, 수강생이 최소 이만큼은 말한 뒤부터 적용 (첫마디 한 번에 끝나는 것 방지) */
 // 쉬운 설명: 고객이 극도로 화나면 실습이 끝납니다. 단, 상담원이 4번 말하기 전에는 참습니다(만회할 기회).
@@ -110,6 +109,13 @@ const CONDITIONAL_WARNING = /(면|시면)\s*(저\s*)?(그냥\s*)?(전화\s*)?(�
 function saidHangup(state: CustomerState, customerText: string | undefined): boolean {
   return state.endConversation || HANGUP_WORDS.test(customerText ?? "");
 }
+// 쉬운 설명: 마무리 단계에서 고객이 '해결됐다·감사' 같은 마무리 말을 했는지 (12/24 시뮬: 판단 AI가 화난 고객의
+//   "해결은 됐네요. 다음엔 이런 일 없게 해 주세요"를 추가 요청으로 봐서 안 끝났고, 고객이 "…"만 남긴 일이 있었음).
+//   마무리 신호를 준 뒤(resolvedAt)에만 씁니다. 판단 AI가 놓쳐도 이런 말이 있으면 마무리로 봅니다.
+const CLOSING_WORDS = /(해결(이|은|는)?\s*(된|됐|되었|다\s*됐)|감사합니다|고맙습니다|수고하세요|수고하셨습니다|들어가세요|안녕히)/;
+function saidClosing(state: CustomerState, customerText: string | undefined, wrapUpActive: boolean): boolean {
+  return state.endConversation || (wrapUpActive && CLOSING_WORDS.test(customerText ?? ""));
+}
 /** 경고 단계에서 고객이 '경고'가 아니라 진짜 끊는 말을 했는지 (12/24 시뮬: 경고 문장을 판단 AI가 끊는 말로 봐서 바로 끝난 일이 있었음) */
 function hungUpInsteadOfWarning(state: CustomerState, customerText: string | undefined): boolean {
   if (customerText == null) return state.endConversation;
@@ -153,7 +159,7 @@ export function decideTurnOutcome(input: {
   // 쉬운 설명: (2026-12-24 사용자 결정) 용건이 해결되기 전에는 고객이 먼저 끊지 않습니다.
   //   용건이 해결됐고 고객이 마무리 말("다 해결된 것 같아요. 감사합니다")을 했으면 '문제 해결'로 종료.
   //   해결 전에 끊는 것은 '매우 화남'의 경고 → 끊는 말 단계뿐입니다. 그 외에 판단 AI가 '끝내려 함'으로 봐도 이어 갑니다.
-  if (state.endConversation && state.resolved) {
+  if (state.resolved && saidClosing(state, input.customerText, Boolean(input.resolvedAt))) {
     out.endReason = "resolved";
     return out;
   }
@@ -171,17 +177,8 @@ export function decideTurnOutcome(input: {
     out.endReason = "customer_left";
     return out;
   }
-  if (state.resolved && state.learnerClosing) {
-    out.endReason = "resolved";
-    return out;
-  }
-  if (state.resolved || input.resolvedAt) {
-    if (!input.resolvedAt) out.startWrapUp = true;
-    else if (input.learnerTurnsSinceWrapUp >= WRAP_UP_GRACE_TURNS) {
-      out.endReason = "resolved";
-      return out;
-    }
-  }
+  // 쉬운 설명: 용건에 답이 다 나왔으면 처음 한 번 '마무리 신호'를 시작합니다. 끝내는 것은 고객이 마무리 말을 했을 때(위)뿐입니다.
+  if (state.resolved && !input.resolvedAt) out.startWrapUp = true;
   if (input.learnerTurns >= input.maxTurns) out.endReason = "turn_limit";
   return out;
 }
