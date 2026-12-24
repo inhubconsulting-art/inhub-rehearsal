@@ -12,7 +12,7 @@
  */
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { END_REASON_LABELS, EMOTION_LABELS, type EndReason } from "../../packages/shared/src/index.ts";
+import { BEHAVIOR_LABELS, END_REASON_LABELS, EMOTION_LABELS, type EndReason } from "../../packages/shared/src/index.ts";
 import { CODE_INFO } from "./checks.ts";
 import type { SimCase } from "./cases.ts";
 import type { SessionRecord } from "./types.ts";
@@ -67,7 +67,7 @@ function sessionRow(r: SessionRecord): unknown[] {
 const TURN_HEADER = [
   "run_id", "session_id", "scenario_title", "case_id", "participant_name", "turn", "learner_seq", "customer_seq", "learner_at_sec", "customer_at_sec",
   "learner_text", "customer_text", "customer_latency_ms", "classifier_latency_ms",
-  "prev_emotion", "raw_emotion", "emotion", "emotion_delta", "resolved", "end_conversation", "learner_closing", "handoff_accepted", "classifier_reason",
+  "prev_emotion", "raw_emotion", "emotion", "emotion_delta", "resolved", "end_conversation", "learner_closing", "handoff_accepted", "behaviors", "classifier_reason",
   "wrapup_directive_active", "learner_turns", "learner_turns_since_wrapup", "outcome_end_reason", "outcome_start_wrapup", "outcome_handoff_pending", "handoff_banner", "classifier_failed", "error", "anomaly_codes",
 ];
 
@@ -75,7 +75,7 @@ function turnRows(r: SessionRecord): unknown[][] {
   return r.turns.map((t) => [
     r.runId, r.sessionId, r.scenario.title, r.caseId, r.participant.name, t.turn, t.learnerSeq, t.customerSeq, t.learnerAtSec, t.customerAtSec,
     t.learnerText, t.customerText, t.customerLatencyMs, t.classifierLatencyMs,
-    t.prevEmotion, t.rawEmotion, t.emotion, t.emotionDelta, t.state?.resolved, t.state?.endConversation, t.state?.learnerClosing, t.state?.handoffAccepted, t.state?.reason,
+    t.prevEmotion, t.rawEmotion, t.emotion, t.emotionDelta, t.state?.resolved, t.state?.endConversation, t.state?.learnerClosing, t.state?.handoffAccepted, (t.state?.behaviors ?? []).join(" "), t.state?.reason,
     t.wrapUpDirectiveActive, t.learnerTurns, t.learnerTurnsSinceWrapUp, t.outcome?.endReason ?? "", t.outcome?.startWrapUp, t.outcome?.handoffPending, t.handoffBannerShown, t.classifierFailed, t.error ?? "",
     r.anomalies.filter((a) => a.turn === t.turn).map((a) => a.code).join(" "),
   ]);
@@ -237,7 +237,7 @@ function sessionDetail(r: SessionRecord): string {
 <td class="l">${esc(t.learnerText)}</td>
 <td class="c">${esc(t.customerText ?? "")}${t.customerLatencyMs != null ? `<div class="mute">${(t.customerLatencyMs / 1000).toFixed(1)}초${t.wrapUpDirectiveActive ? " · 마무리 지시 붙음" : ""}</div>` : ""}</td>
 <td>${t.prevEmotion}→<b>${t.emotion}</b>${t.emotionDelta ? ` (${t.emotionDelta > 0 ? "+" : ""}${t.emotionDelta})` : ""}<div class="mute">${esc(emoLabel(t.emotion))}${t.rawEmotion != null && t.rawEmotion !== t.emotion ? ` · 원값 ${t.rawEmotion}` : ""}</div></td>
-<td>${st ? `${st.resolved ? '<span class="pill green">해결</span>' : ""}${st.endConversation ? '<span class="pill red">고객 종료</span>' : ""}${st.learnerClosing ? '<span class="pill gray">상담원 인사</span>' : ""}${st.handoffAccepted ? '<span class="pill amber">이관 수락</span>' : ""}<div class="mute">${esc(st.reason)}</div>` : '<span class="flag">판단 없음</span>'}</td>
+<td>${st ? `${st.resolved ? '<span class="pill green">해결</span>' : ""}${st.endConversation ? '<span class="pill red">고객 종료</span>' : ""}${st.learnerClosing ? '<span class="pill gray">상담원 인사</span>' : ""}${st.handoffAccepted ? '<span class="pill amber">이관 수락</span>' : ""}${(st.behaviors ?? []).map((b) => `<span class="pill green">${esc(BEHAVIOR_LABELS[b])}</span>`).join("")}<div class="mute">${esc(st.reason)}</div>` : '<span class="flag">판단 없음</span>'}</td>
 <td>${out ? `${out.endReason ? `<b>종료: ${esc(endLabel(out.endReason))}</b>` : ""}${out.startWrapUp ? '<div class="pill amber">마무리 신호 시작</div>' : ""}${out.handoffPending ? '<div class="pill amber">연결 대기</div>' : ""}` : ""}<div class="mute">수강생 ${t.learnerTurns}턴${t.learnerTurnsSinceWrapUp ? ` · 신호 후 ${t.learnerTurnsSinceWrapUp}` : ""}</div></td>
 <td>${t.error ? `<div class="flag">${esc(t.error)}</div>` : ""}${flags.map((f) => `<div class="flag">${esc(f)}</div>`).join("")}</td></tr>`;
     })

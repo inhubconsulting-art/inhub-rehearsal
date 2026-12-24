@@ -11,8 +11,11 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import {
   buildClassifierPrompt,
+  checkBehaviors,
   clampEmotion,
   CustomerStateSchema,
+  fallbackCustomerState,
+  INTERRUPT_MARK,
   type CustomerState,
   type ScenarioContent,
   type TranscriptLine,
@@ -44,9 +47,10 @@ export async function classifyCustomerState(
     text: { format: zodTextFormat(CustomerStateSchema, "customer_state") },
   });
   const parsed = res.output_parsed;
+  // 쉬운 설명: '잘한 행동' 태그는 코드로 한 번 더 거릅니다(사과하는 말이 실제로 있는지 등, flow.ts checkBehaviors)
   const state: CustomerState = parsed
-    ? { ...parsed, emotion: clampEmotion(parsed.emotion) }
-    : { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, reason: "판단 실패" };
+    ? checkBehaviors({ ...parsed, emotion: clampEmotion(parsed.emotion) }, lines, INTERRUPT_MARK)
+    : fallbackCustomerState(prevEmotion);
   return {
     state,
     usage: {

@@ -44,7 +44,7 @@ const BLANK: ScenarioContent = {
     handoffExpected: "",
   },
   modelAnswers: [],
-  voice: { voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "" },
+  voice: { voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "", replyTiming: "instant" },
 };
 
 export default async function NewScenario() {

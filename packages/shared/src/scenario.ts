@@ -92,12 +92,27 @@ export const WAIT_FOR_LEARNER_LABELS: Record<WaitForLearner, string> = {
 };
 const WAIT_TO_EAGERNESS: Record<WaitForLearner, "low" | "medium" | "high"> = { patient: "low", normal: "medium", quick: "high" };
 
+/**
+ * 쉬운 설명: AI 고객이 언제 대답을 시작할지 (2026-12-24 시험 기능, OpenAI 기본 음성에서만 동작).
+ *   - instant(바로 대답): 지금까지처럼 상담원 말이 끝나면 바로 대답합니다. 판단 AI의 감정 판단은 한 턴 늦게 반영됩니다.
+ *   - afterJudge(판단 후 대답): 판단 AI가 상담원의 방금 말을 먼저 판단하고, 그 결과를 반영해 대답합니다.
+ *     더 정확하지만 대답 전에 1~3초 멈칫합니다. 판단이 3초 넘게 걸리면 기다리지 않고 대답합니다.
+ *   GPT-Live·Gemini 는 자동 대답을 끌 수 없어 늘 instant 로 동작합니다. 시험해 보고 남길지 정합니다.
+ */
+export const REPLY_TIMINGS = ["instant", "afterJudge"] as const;
+export type ReplyTiming = (typeof REPLY_TIMINGS)[number];
+export const REPLY_TIMING_LABELS: Record<ReplyTiming, string> = {
+  instant: "바로 대답 (지금까지 방식)",
+  afterJudge: "판단 후 대답 (시험 중 · OpenAI 실시간만, 대답 전 1~3초 멈춤)",
+};
+
 /** OpenAI 음성 통화의 turn_detection 설정값 */
-export function turnDetectionFor(wait: WaitForLearner | undefined) {
+export function turnDetectionFor(wait: WaitForLearner | undefined, replyTiming?: ReplyTiming) {
   return {
     type: "semantic_vad" as const,
     eagerness: WAIT_TO_EAGERNESS[wait ?? "patient"],
-    create_response: true,
+    // 쉬운 설명: '판단 후 대답'이면 자동 대답을 끄고, 상시 서버(worker)가 판단을 마친 뒤 대답하라고 신호를 보냅니다.
+    create_response: replyTiming !== "afterJudge",
     // 수강생이 AI 말 도중에 끼어들면 AI가 말을 멈춤 (실제 통화처럼)
     interrupt_response: true,
   };
@@ -204,8 +219,10 @@ export const ScenarioContentSchema = z.object({
       waitForLearner: z.enum(WAIT_FOR_LEARNER).default("patient"),
       /** 발화 모델 (SPEECH_MODELS 의 id). 비어 있으면 서버 기본값 */
       model: z.string().default(""),
+      /** AI 고객이 언제 대답을 시작할지 (REPLY_TIMINGS, 시험 기능) */
+      replyTiming: z.enum(REPLY_TIMINGS).default("instant"),
     })
-    .default({ voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "" }),
+    .default({ voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "", replyTiming: "instant" }),
 });
 
 export type ScenarioContent = z.infer<typeof ScenarioContentSchema>;

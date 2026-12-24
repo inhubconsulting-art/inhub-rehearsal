@@ -11,7 +11,7 @@
  * =====================
  */
 import { createHash } from "node:crypto";
-import { buildCustomerInstructions, buildEmotionDirective, speechModelFor, speechProviderFor, turnDetectionFor } from "@inhub/shared";
+import { buildCustomerInstructions, buildEmotionDirective, buildReconnectBlock, speechModelFor, speechProviderFor, turnDetectionFor } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
@@ -86,15 +86,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
     // 재접속: 이전 통화를 정리하고 지금까지의 대화를 이어서 진행
     // 쉬운 설명: 다시 연결하는 경우: 이전 통화를 끊고, 지금까지의 대화를 AI 고객에게 알려 이어서 말하게 합니다.
+    //   (worker 도 통화 중 지시문을 새로 쓸 때 같은 buildReconnectBlock 으로 이 부분을 다시 만듭니다)
     if (session.openai_call_id) {
       await hangupCall(session.openai_call_id).catch(() => {});
-      const prev = await getMessages(session.id);
-      if (prev.length) {
-        const transcript = prev
-          .map((m) => `${m.role === "learner" ? "상담원" : "고객(당신)"}: ${m.content}`)
-          .join("\n");
-        instructions += `\n\n# 통화가 잠시 끊겼다가 다시 연결되었습니다\n지금까지의 대화:\n${transcript}\n\n다시 연결된 것을 짧게 언급하고 대화를 이어가세요. 처음 용건을 다시 말하지 마세요.`;
-      }
+      instructions += buildReconnectBlock(await getMessages(session.id));
     }
 
     // 쉬운 설명: 음성 통화 설정: 사용할 모델, AI 고객 지시문, 한국어 자막(전사), 목소리.
@@ -109,7 +104,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           // 쉬운 설명: 자동 '말 끝 감지'를 켭니다(실시간 대화). 수강생이 말을 멈추면 고객이 알아서 답하고,
           //   고객이 말하는 도중에 수강생이 말하면 고객이 말을 멈춥니다. 얼마나 기다렸다가 답할지는
           //   시나리오의 '수강생이 머뭇거릴 때' 설정(voice.waitForLearner)을 따릅니다.
-          turn_detection: turnDetectionFor(content.voice.waitForLearner),
+          //   '판단 후 대답'(voice.replyTiming, 시험 기능)이면 자동 대답을 끄고 worker 가 판단 뒤 대답시킵니다.
+          turn_detection: turnDetectionFor(content.voice.waitForLearner, content.voice.replyTiming),
         },
         output: { voice: content.voice.voice },
       },

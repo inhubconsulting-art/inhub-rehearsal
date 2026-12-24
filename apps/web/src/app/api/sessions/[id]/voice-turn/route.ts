@@ -2,8 +2,8 @@
  * ===== 쉬운 설명 =====
  * 무엇: GPT-Live·Gemini Live 음성 통화에서 '확정된 말 한 마디'를 받아 저장하는 서버 창구.
  *     수강생 말이면 저장만 하고, 고객 말이면 저장 → 고객 감정 판단 → 종료 규칙(flow.ts) 판단까지 합니다.
- *     감정이 바뀌었거나 마무리 단계가 되면, 통화 중인 AI 고객에게 전할 '진행 안내' 글을 돌려줍니다
- *     (브라우저가 그 글을 AI 고객에게 슬쩍 전달).
+ *     통화 중인 AI 고객에게 전할 피드백(진행 안내) '지금 상황 전체' 한 벌을 돌려줍니다(브라우저가 필요할 때 AI 고객에게 슬쩍 전달).
+ *     판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내도 들어갑니다(2026-12-24).
  * 언제: 새 발화 모델(GPT-Live·Gemini Live) 음성 대화 중, 한 사람의 말이 끝날 때마다.
  * 리뷰 포인트: 기존 OpenAI 실시간 방식은 상시 서버(worker, apps/worker/src/sideband.ts)가 같은 일을 합니다.
  *         이 창구는 그 일을 웹 서버에서 똑같이 하는 것입니다(감정 판단·종료 규칙은 같은 공통 코드 사용).
@@ -15,13 +15,12 @@
  */
 import { z } from "zod";
 import {
-  buildEmotionDirective,
+  buildLiveFeedbackParts,
   decideTurnOutcome,
   holdEmotionAfterInterruption,
   markInterruptions,
   rageStageFor,
   speechProviderFor,
-  WRAP_UP_DIRECTIVE,
   type TranscriptLine,
 } from "@inhub/shared";
 import { adminClient } from "@/lib/supabase/admin";
@@ -102,11 +101,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const rageUsed = rageStageFor(earlier, learnerTurns, content.persona.initialEmotion);
     const rageNext = rageStageFor([...earlier, state.emotion], learnerTurns, content.persona.initialEmotion);
 
-    // 쉬운 설명: AI 고객에게 전할 진행 안내 (감정이 바뀌었을 때, 경고·끊는 말 단계일 때, 마무리 단계가 시작될 때)
-    const directives: string[] = [];
-    if (state.emotion !== prevEmotion || rageNext !== "none")
-      directives.push(buildEmotionDirective(state.emotion, { voice: true, rage: rageNext }));
-
     const learnerTurnsSinceWrapUp = session.resolved_at
       ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
       : 0;
@@ -121,8 +115,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     });
     if (outcome.startWrapUp) {
       await adminClient().from("sessions").update({ resolved_at: new Date().toISOString() }).eq("id", session.id).then(() => {}, () => {});
-      directives.push(WRAP_UP_DIRECTIVE);
     }
+
+    // 쉬운 설명: AI 고객 피드백(진행 안내) '지금 상황 전체' 한 벌. 마무리 단계·상담원의 좋은 응대·지금 감정·경고 규칙을 담습니다.
+    //   GPT-Live·Gemini 는 지시문을 바꿀 수 없어 덧붙이므로 맨 앞에 '갱신 머리말'을 붙입니다(처음 고객 설정은 그대로 지키라고 명시).
+    //   shouldSend: 감정이 바뀜·경고 단계·좋은 응대·마무리 시작 중 하나면 true. 브라우저는 이것과 '지난번 피드백과 글이 달라졌는지'로
+    //   보낼지 정합니다(좋은 응대 안내가 다음 턴에 빠지는 경우도 보내야 지난 '방금 사과했어요'가 남지 않음).
+    const feedback = buildLiveFeedbackParts({
+      emotion: state.emotion,
+      rage: rageNext,
+      behaviors: state.behaviors,
+      wrapUp: Boolean(session.resolved_at) || outcome.startWrapUp,
+      liveHeader: true,
+    });
+    const shouldSend = state.emotion !== prevEmotion || rageNext !== "none" || state.behaviors.length > 0 || outcome.startWrapUp;
     if (outcome.handoffPending) {
       await adminClient()
         .from("sessions")
@@ -137,8 +143,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       seq: customerMsg.seq,
       emotion: state.emotion,
       ended: Boolean(outcome.endReason),
-      // GPT-Live 는 안내 한 번에 길이 제한(약 500토큰)이 있어 따로따로 보냅니다.
-      directives,
+      // GPT-Live 는 안내 한 번에 길이 제한(약 500토큰)이 있어 조각으로 나눠 순서대로 보냅니다.
+      feedback,
+      shouldSend,
+      // 쉬운 설명: 시험 확인용. 판단 AI가 잡은 잘한 행동과 근거를 브라우저 개발자 도구(Console)에 보여 줍니다.
+      behaviors: state.behaviors,
+      reason: state.reason,
     });
   } catch (e) {
     return apiError(e);

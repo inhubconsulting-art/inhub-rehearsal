@@ -4,17 +4,20 @@
  * 언제: 대화를 시작할 때(①), 고객이 말할 때마다(②), 대화가 끝난 뒤(③), 강사가 요약을 요청할 때(④).
  *     ①에는 매 턴 '지금 감정' 지침(buildEmotionDirective)이 덧붙어, 감정 점수에 따라 고객의 말투와 행동이 달라집니다.
  *     음성 상담에는 감정 단계별 '목소리 연기' 지침(VOICE_ACTING)도 붙고, 모든 상담에 '전문 용어 대신 보통 사람 말' 규칙이 있습니다.
+ *     음성 통화 중 피드백은 buildLiveFeedbackParts 가 '지금 상황 전체' 한 벌(마무리·상담원의 좋은 응대·감정·경고 규칙)로 만듭니다.
  * 리뷰 포인트: 가장 중요한 리뷰 대상입니다. 지시문 문장을 읽고 '이렇게 행동하는 고객/코치가 맞는가'를 판단하세요. 문장만 고쳐도 AI
  *         행동이 바뀝니다. 고칠 때는 맨 위 PROMPT_VERSION 날짜도 올려 주세요.
  * =====================
  */
 import { COMPETENCY_LABELS, type ScenarioContent } from "./scenario";
-import { clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
+import { type BehaviorTag, clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
 import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./flow";
 
 /** 프롬프트 구조가 바뀌면 올린다. 평가 결과와 함께 저장되어 비교·회귀 테스트에 쓰인다. */
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
-export const PROMPT_VERSION = "2026-12-23.2";
+//   2026-12-24.1: 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 고르고, AI 고객 피드백에 '그 점을 인정하라'를 넣음.
+//                 통화 중 피드백을 '최신 하나'로 정리(OpenAI 기본은 지시문 통째로 갱신, GPT-Live·Gemini는 갱신 머리말).
+export const PROMPT_VERSION = "2026-12-24.1";
 
 export interface TranscriptLine {
   seq: number;
@@ -245,13 +248,30 @@ const NO_QUIT = `# 이번 답변 규칙 (꼭 지킬 것)
 아무리 화가 나도 이번 답변에서는 대화를 끝내지 않습니다. "끊겠습니다", "됐어요, 그만할게요"처럼 끊는 말은 하지 않고,
 불만과 요구를 말하며 대화를 이어 갑니다. (민원을 넣겠다는 말은 해도 되지만, 그 말로 대화를 끝내지는 않습니다)`;
 
+// 쉬운 설명: 상담원이 잘한 행동을 했을 때 AI 고객에게 '그 점을 알아들었다'는 반응을 하게 하는 문장 (2026-12-24).
+//   상담원이 최선을 다해도 AI 고객이 처음 감정대로 밀고 가던 문제를 줄이려는 것입니다. 예시는 뜻만 참고하게 합니다.
+const BEHAVIOR_NOTES: Record<BehaviorTag, string> = {
+  apology_solution: `- 방금 상담원이 사과와 함께 구체적인 해결 방법을 내놓았습니다. 이번 답변에서 그 점을 알아들었다는 반응을 짧게 보입니다.
+  예) "네, 그렇게 해 주시면 되겠네요." / "진작 그렇게 말씀해 주시지… 알겠어요." (상황에 맞게 바꿔 말합니다)
+  앙금이 남았더라도 직전보다 한결 누그러진 말투로 말하고, 같은 불만을 다시 따지지 않습니다.`,
+  empathy: `- 방금 상담원이 당신의 불편하고 속상한 마음을 알아주었습니다. 마음이 조금 놓였다는 것을 짧게 드러냅니다.
+  예) "네… 그렇게 말씀해 주시니 좀 낫네요." (상황에 맞게 바꿔 말합니다)
+  화가 나 있더라도 날 선 말투를 한 단계 누그러뜨립니다. 다만 해결책이 없으면 용건은 계속 확인합니다.`,
+};
+
+function behaviorSection(behaviors: readonly BehaviorTag[] | undefined): string {
+  const notes = [...new Set(behaviors ?? [])].map((b) => BEHAVIOR_NOTES[b]).filter(Boolean);
+  return notes.length ? `\n\n# 방금 상담원의 좋은 응대 (이번 답변에 반영)\n${notes.join("\n")}` : "";
+}
+
 export function buildEmotionDirective(
   level: number,
-  opts?: { rage?: RageStage; tooEarlyToLeave?: boolean; voice?: boolean },
+  opts?: { rage?: RageStage; tooEarlyToLeave?: boolean; voice?: boolean; behaviors?: readonly BehaviorTag[] },
 ): string {
   const lv = clampEmotion(level);
   // 쉬운 설명: 화가 났어도 경고 전에는 스스로 끊지 않게 합니다(NO_QUIT). 끊는 때는 경고 단계 안내(RAGE_WARN → RAGE_FINAL)를 따릅니다.
   //   (대화 초반(tooEarlyToLeave)이어도 같은 NO_QUIT 규칙이라 따로 나누지 않음)
+  //   상담원의 잘한 행동(behaviors)은 규칙 바로 앞에 붙입니다. 규칙은 AI가 가장 잘 따르도록 늘 맨 끝에 둡니다.
   const rule = opts?.rage === "warn" ? RAGE_WARN : opts?.rage === "final" ? RAGE_FINAL : lv >= ANGRY_EMOTION ? NO_QUIT : "";
   return `# 지금 당신의 감정: ${EMOTION_LABELS[lv]} (0~4 중 ${lv})
 - 가장 먼저: 상담원의 이번 말에 반말(존댓말 사이에 섞인 반말 포함)이나 무례가 있으면, 무엇보다 먼저 그 말투부터 짚습니다.
@@ -262,7 +282,39 @@ ${EMOTION_BEHAVIOR[lv]}${opts?.voice ? `\n- 목소리: ${VOICE_ACTING[lv]}` : ""
   · 같은 질문에 같은 취지의 답을 두 번 들었다면 더 캐묻지 않습니다. 화가 났으면 불만을 남긴 채 받아들입니다.
   · 민원·녹취·책임자 같은 압박은 한 대화에서 두 번까지만 말합니다. 두 번 말했는데 달라진 게 없으면 더 반복하지 말고 실망을 드러냅니다.${
     opts?.voice ? `\n  · 전화 통화입니다. 한 번에 1~2문장, 5초 안팎으로 짧게 말하고 상담원의 대답을 기다립니다.` : ""
-  }${rule ? `\n\n${rule}` : ""}`;
+  }${behaviorSection(opts?.behaviors)}${rule ? `\n\n${rule}` : ""}`;
+}
+
+/**
+ * 쉬운 설명: 음성 통화 중 AI 고객에게 주는 피드백(진행 안내)을 '지금 상황 전체' 한 벌로 만듭니다 (2026-12-24).
+ *   예전에는 감정이 바뀔 때마다 쪽지를 하나씩 쌓아서, 지난 쪽지(예: '끊겠다고 경고하세요')가 계속 남았습니다.
+ *   이제는 마무리 단계·좋은 응대·지금 감정·경고 규칙을 매번 한 벌로 만들어 '최신 피드백 하나'만 따르게 합니다.
+ *   - OpenAI 기본 음성(worker): 처음 지시문 + 이 피드백으로 지시문을 통째로 새로 씁니다(liveHeader 없음).
+ *   - GPT-Live·Gemini: 지시문을 바꿀 수 없어 덧붙이므로, 맨 앞에 '갱신 머리말'(LIVE_FEEDBACK_HEADER)을 붙입니다.
+ *   GPT-Live 는 한 번에 보낼 수 있는 길이(약 500토큰)가 있어 두 조각으로 나눠 돌려줍니다(순서대로 보내면 됨).
+ */
+export const LIVE_FEEDBACK_HEADER = `# 진행 안내 (갱신)
+지금까지 통화 중에 받은 '진행 안내'(감정 단계·경고·마무리·좋은 응대)는 이 안내와 바로 뒤에 이어지는 안내로 바뀝니다.
+처음에 받은 고객 설정(이름·상황·성격·말투·알고 있는 사실·속마음)과 지금까지 나눈 대화 내용은 그대로 지킵니다.`;
+
+export function buildLiveFeedbackParts(opts: {
+  emotion: number;
+  rage?: RageStage;
+  behaviors?: readonly BehaviorTag[];
+  wrapUp?: boolean;
+  /** GPT-Live·Gemini 처럼 덧붙이는 방식이면 true (갱신 머리말을 붙임) */
+  liveHeader?: boolean;
+}): string[] {
+  const first = [opts.liveHeader ? LIVE_FEEDBACK_HEADER : "", opts.wrapUp ? WRAP_UP_DIRECTIVE : ""].filter(Boolean).join("\n\n");
+  const emotion = buildEmotionDirective(opts.emotion, { voice: true, rage: opts.rage, behaviors: opts.behaviors });
+  return first ? [first, emotion] : [emotion];
+}
+
+/** 쉬운 설명: 다시 연결된 통화에서 지금까지의 대화를 AI 고객에게 알려 주는 부분 (대화가 없으면 빈 글) */
+export function buildReconnectBlock(prev: { role: string; content: string }[]): string {
+  if (!prev.length) return "";
+  const transcript = prev.map((m) => `${m.role === "learner" ? "상담원" : "고객(당신)"}: ${m.content}`).join("\n");
+  return `\n\n# 통화가 잠시 끊겼다가 다시 연결되었습니다\n지금까지의 대화:\n${transcript}\n\n다시 연결된 것을 짧게 언급하고 대화를 이어가세요. 처음 용건을 다시 말하지 마세요.`;
 }
 
 /** 텍스트 모드: 매 턴 지시문 끝에 붙이는 진행 안내 (마무리 신호 + 지금 감정) */
@@ -284,7 +336,22 @@ export function formatTranscript(lines: TranscriptLine[]): string {
 /** 매 고객 발화 후 고객 상태 판단 */
 // 쉬운 설명: ② 고객 감정 판단 지시문. 고객이 말할 때마다 감정(0~4), 용건에 답이 다 나왔는지, 대화를 끝내려는지,
 //   상담원이 마무리 인사를 했는지, 연결·이관을 고객이 받아들였는지 판단합니다. 이 판단으로 대화 종료 규칙이 움직입니다.
-export function buildClassifierPrompt(c: ScenarioContent, lines: TranscriptLine[], prevEmotion: number): string {
+/** 대화 글에서 가장 마지막 상담원 말 (잘한 행동 판단용. 판단 AI가 엉뚱한 줄을 보지 않게 그대로 옮겨 적음) */
+function lastLearnerLine(lines: TranscriptLine[]): string {
+  return (lines.filter((l) => l.role === "learner").at(-1)?.content ?? "(없음)").replace(/"/g, "'");
+}
+
+//   beforeReply: '판단 후 대답'(OpenAI 기본 음성 시험 기능)에서 상담원 말이 끝나자마자, 고객이 대답하기 전에 판단할 때 true.
+//     이때 대화의 마지막 줄은 상담원 말이고, emotion 은 '고객이 곧 이 감정으로 대답할' 감정입니다.
+export function buildClassifierPrompt(
+  c: ScenarioContent,
+  lines: TranscriptLine[],
+  prevEmotion: number,
+  opts?: { beforeReply?: boolean },
+): string {
+  const emotionLine = opts?.beforeReply
+    ? "- emotion: 마지막 상담원 발화를 들은 지금 고객의 감정 (0~4 정수, 고객은 곧 이 감정으로 대답합니다). 한 턴에 2단계 이상 급변하는 것은 드뭅니다."
+    : "- emotion: 마지막 고객 발화 시점의 감정 (0~4 정수). 한 턴에 2단계 이상 급변하는 것은 드뭅니다.";
   return `CS 롤플레이 대화에서 '고객'의 현재 상태를 판단하세요.
 
 # 상황: ${c.title}
@@ -307,7 +374,7 @@ ${EMOTION_LABELS.map((l, i) => `${i}: ${l}`).join("\n")}
 ${formatTranscript(lines)}
 
 # 판단
-- emotion: 마지막 고객 발화 시점의 감정 (0~4 정수). 한 턴에 2단계 이상 급변하는 것은 드뭅니다.
+${emotionLine}
   상담원의 반말·무례·비꼼·핑계·고객 탓은 안내 내용과 관계없이 감정을 1단계 이상 올립니다(심하면 2단계).
   같은 턴에 좋은 안내가 있어도, 상담원이 반말·무례를 사과하고 고치기 전까지는 감정을 내리지 않습니다.
   고객의 말투는 직전 감정에 맞춰 연기된 것이므로, 고객 말이 거칠다는 이유만으로 감정을 올리거나 유지하지 않습니다.
@@ -325,6 +392,16 @@ ${formatTranscript(lines)}
   따로 연락하도록 인계), 마지막 고객 발화가 그것을 받아들였는가. 다음은 이관이 아니므로 false 입니다:
   상담원이 직접 처리하고 결과를 문자·알림·전화로 알려 주겠다는 안내, 처리 일정·접수 확인 안내, 고객이 "처리되면 연락 주세요"라고 하는 말,
   상담원이 "확인해 보겠다"며 잠시 기다려 달라는 말.
+- behaviors: 아래 '판단할 상담원 발화' 하나만 보고, '잘한 행동'이 있으면 골라 담습니다(여러 개 가능, 없으면 빈 배열).
+  다른 상담원 발화는 보지 않습니다.
+  판단할 상담원 발화: "${lastLearnerLine(lines)}"
+  먼저 확인: 그 발화에 반말(문장 끝이 "~해", "~야", "~거야", "~줄게", "~보내" 등)이나 무례·핑계·고객 탓이 하나라도 있거나,
+  발화 앞에 ${INTERRUPT_MARK} 표시가 있으면 내용이 좋아도 빈 배열입니다.
+  · apology_solution: 사과하는 말("죄송합니다", "사과드립니다" 등)이 그 발화 안에 실제로 있고, 같은 발화에서 구체적인 해결 방법·처리 일정·대안을 함께 제시함.
+    사과하는 말 없이 해결책만 있으면 해당하지 않습니다. "죄송합니다"만 하거나 "확인해 보겠습니다"만 하고 진전이 없어도 해당하지 않습니다.
+  · empathy: 고객의 감정이나 처지를 구체적으로 알아주는 말이 그 발화 안에 실제로 있음
+    (예: "많이 급하셨겠어요", "해외에서 결제가 안 되니 정말 당황하셨겠어요", "두 번이나 오셨으니 번거로우셨겠어요").
+    사과·안내·"네, 고객님" 같은 호응만 있으면 해당하지 않습니다.
 - reason: 한 줄 근거`;
 }
 

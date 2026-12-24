@@ -11,21 +11,28 @@
  *     '매우 화남'이 이어지면 다음 고객 말에 '경고 한 번 → 끊는 말' 안내를 보내고, 끊는 말 뒤에도 그대로면 종료합니다(flow.ts).
  *     수강생이 고객 목소리가 나오는 도중에 말을 시작하면 '끼어들기'로 보고, AI 고객에게 바로 알리고(불쾌함 반응)
  *     감정 판단 때 그 말 앞에 '[상담원이 고객 말을 끊고 말함]' 표시를 붙입니다(DB 원문은 그대로).
+ *     (2026-12-24) AI 고객 피드백을 쌓지 않고, '처음 지시문 + 최신 피드백 하나'로 통화 지시문을 통째로 새로 씁니다(session.update).
+ *     대화 내용은 그대로 남습니다. 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내도 넣습니다.
+ *     시나리오가 '판단 후 대답'(voice.replyTiming=afterJudge, 시험 기능)이면 상담원 말이 끝나자마자 먼저 판단하고,
+ *     피드백을 고친 뒤 AI 고객에게 대답하라고 신호(response.create)를 보냅니다. 판단이 3초 넘게 걸리면 기다리지 않고 대답시킵니다.
  * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 마지막 말이 다 들릴 만큼 기다렸다 끊기,
  *         10분간 아무 말 없으면 '중단'으로 정리)이 운영 기준과 맞는지 확인하세요.
  * =====================
  */
 import WebSocket from "ws";
 import {
-  buildEmotionDirective,
+  BEHAVIOR_LABELS,
+  buildCustomerInstructions,
+  buildLiveFeedbackParts,
+  buildReconnectBlock,
   decideTurnOutcome,
   EVENT_TYPES,
   holdEmotionAfterInterruption,
   INTERRUPTED_DIRECTIVE,
   markInterruptions,
   rageStageFor,
+  type BehaviorTag,
   type RageStage,
-  WRAP_UP_DIRECTIVE,
   type CohortRow,
   type ScenarioContent,
   type SessionRow,
@@ -42,6 +49,9 @@ import {
   loadScenarioContent,
 } from "./clients";
 import { env } from "./env";
+
+/** 판단 후 대답: 판단을 기다리는 최대 시간. 넘으면 판단 없이 대답시킵니다(고객이 멍하니 멈춰 있지 않게) */
+const PRE_JUDGE_TIMEOUT_MS = 3000;
 
 /**
  * 음성 통화 사이드밴드.
@@ -79,6 +89,14 @@ class SidebandSession {
   private resolvedAt: string | null;
   private learnerTurnsSinceWrapUp = 0;
   private handoffStatus: "pending" | "done" | null;
+  /** 지금 통화 지시문의 피드백 부분 (같은 글이면 다시 보내지 않음). 처음 값은 웹앱이 통화를 열 때 넣은 감정 안내와 같음 */
+  private lastFeedback: string;
+  /** '판단 후 대답' 시험 기능을 쓰는 통화인지 (시나리오 voice.replyTiming) */
+  private readonly afterJudge: boolean;
+  /** 판단 후 대답: 상담원 말이 새로 확정될 때마다 1씩 올림. 판단이 끝났을 때 번호가 바뀌었으면(상담원이 또 말함) 그 판단은 버림 */
+  private replyGen = 0;
+  /** 판단 후 대답: 고객이 대답하기 전에 미리 판단한 감정 (그 대답을 저장할 때 이 감정으로 기록) */
+  private preJudged: { emotion: number } | null = null;
 
   constructor(
     readonly session: SessionRow,
@@ -86,11 +104,15 @@ class SidebandSession {
     readonly content: ScenarioContent,
     readonly timeLimitSec: number,
     initialLearnerTurns: number,
+    /** 처음 지시문(고객 설정 + 재접속이면 지금까지의 대화). 피드백을 바꿀 때마다 이 뒤에 최신 피드백을 붙여 통째로 새로 씀 */
+    readonly baseInstructions: string,
   ) {
     this.emotion = session.current_emotion ?? content.persona.initialEmotion;
     this.learnerTurns = initialLearnerTurns;
     this.resolvedAt = session.resolved_at ?? null;
     this.handoffStatus = session.handoff?.status ?? null;
+    this.afterJudge = content.voice.replyTiming === "afterJudge";
+    this.lastFeedback = buildLiveFeedbackParts({ emotion: this.emotion }).join("\n\n");
   }
 
   start() {
@@ -196,6 +218,10 @@ class SidebandSession {
             const row = await appendMessage(this.session.id, "learner", text);
             if (interrupted) this.interruptedSeqs.add(row.seq);
           });
+          // 쉬운 설명: '판단 후 대답'이면 여기서 먼저 판단하고, 피드백을 고친 뒤 AI 고객에게 대답하라고 합니다.
+          if (this.afterJudge) void this.judgeThenReply(++this.replyGen);
+        } else if (this.afterJudge) {
+          this.requestReply(); // 글자로 못 바꿨으면 판단 없이 바로 대답
         }
         // 쉬운 설명: 수강생 말을 글자로 바꾸는 데 든 사용량(전사 비용)도 누적합니다.
         // 토큰 단위로 오면 토큰 수를, 시간 단위로 오면 초를 기록합니다.
@@ -216,6 +242,7 @@ class SidebandSession {
 
       case "conversation.item.input_audio_transcription.failed":
         if (ev.item_id) this.pendingUserItems.delete(ev.item_id);
+        if (this.afterJudge) this.requestReply(); // 글자로 못 바꿨으면 판단 없이 바로 대답
         break;
 
       // 쉬운 설명: AI 고객 말이 끝나면 그 글자를 저장합니다.
@@ -263,29 +290,29 @@ class SidebandSession {
     await this.enqueue(async () => {
       await appendMessage(this.session.id, "customer", text);
       const msgs = await getMessages(this.session.id);
-      // 쉬운 설명: 감정 판단 글에는 끼어든 상담원 말 앞에 표시를 붙입니다 (DB 원문은 그대로)
-      const lines = markInterruptions(
-        msgs.map((m) => ({ seq: m.seq, role: m.role, content: m.content })),
-        this.interruptedSeqs,
-      );
-      const { state, usage } = await classifyCustomerState(this.content, lines, this.emotion);
+      // 쉬운 설명: '판단 후 대답'으로 이미 이 대답 전에 감정을 판단했다면(pre), 이번 판단은 종료·마무리 판단에만 씁니다.
+      const pre = this.preJudged;
+      this.preJudged = null;
+      const t0 = Date.now();
+      const { state, usage } = await classifyCustomerState(this.content, this.judgeLines(msgs), this.emotion);
       // 쉬운 설명: 바로 앞 수강생 말이 끼어든 말이면, 이번 턴에는 감정을 직전보다 내리지 않습니다(flow.ts).
       const lastLearner = msgs.filter((m) => m.role === "learner").at(-1);
       if (lastLearner && this.interruptedSeqs.has(lastLearner.seq)) {
         state.emotion = holdEmotionAfterInterruption(state.emotion, this.emotion, lastLearner.content);
       }
+      // 고객은 미리 판단한 감정으로 대답했으므로 그 감정으로 기록합니다(다음 판단의 '직전 감정'도 이것)
+      if (pre) state.emotion = pre.emotion;
       // 쉬운 설명: 분노 경고 단계. 방금 고객 말은 지난번에 보낸 단계(rageUsed)로 만들어졌고, 다음 고객 말에 줄 단계(rageNext)를 새로 계산합니다.
+      //   '판단 후 대답'이면 다음 단계는 다음 상담원 말을 들은 뒤 미리 판단할 때 정하므로 여기서는 그대로 둡니다.
       const rageUsed = this.rageSent;
-      const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion).slice(0, -1); // 방금 말(감정 아직 없음) 제외
-      const rageNext = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion);
-      // 쉬운 설명: 감정 단계가 바뀌었거나 경고·끊는 말 단계면 통화 중인 AI 고객에게 '지금 감정'(단계별 말투·행동·경고)을 알려 줍니다.
-      if (state.emotion !== this.emotion || rageNext !== "none") {
-        this.sendSystem(buildEmotionDirective(state.emotion, { voice: true, rage: rageNext }));
+      if (!pre) {
+        const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion).slice(0, -1); // 방금 말(감정 아직 없음) 제외
+        this.rageSent = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion);
       }
-      this.rageSent = rageNext;
       this.emotion = state.emotion;
       await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
       await addUsage(this.session.id, usage);
+      log(this.session.id, pre ? "judge(after reply)" : "judge", this.judgeSummary(state.emotion, pre ? [] : state.behaviors, state.reason, t0));
 
       // 쉬운 설명: 종료 규칙(flow.ts)으로 끝낼지·마무리 신호를 줄지·연결 대기로 둘지 정합니다.
       const outcome = decideTurnOutcome({
@@ -300,8 +327,10 @@ class SidebandSession {
       if (outcome.startWrapUp) {
         this.resolvedAt = new Date().toISOString();
         await db.from("sessions").update({ resolved_at: this.resolvedAt }).eq("id", this.session.id).then(() => {}, () => {});
-        this.sendSystem(WRAP_UP_DIRECTIVE);
       }
+      // 쉬운 설명: AI 고객 피드백을 '지금 상황 전체' 한 벌로 다시 만들어, 달라졌으면 통화 지시문을 통째로 새로 씁니다.
+      //   (바로 대답: 감정·경고·잘한 행동·마무리 모두 반영 / 판단 후 대답: 잘한 행동은 이미 지난 일이라 빼고, 마무리 시작만 반영)
+      this.applyFeedback(this.emotion, this.rageSent, pre ? [] : state.behaviors);
       if (outcome.handoffPending) {
         this.handoffStatus = "pending";
         await db
@@ -314,7 +343,41 @@ class SidebandSession {
     });
   }
 
-  /** 통화 중인 AI 고객에게 진행 안내(시스템 메시지)를 보냄. 고객 말로 읽히지 않고 다음 답변에만 반영됨 */
+  /** 감정 판단용 대화 글: 끼어든 상담원 말 앞에 표시를 붙임 (DB 원문은 그대로) */
+  private judgeLines(msgs: { seq: number; role: "learner" | "customer"; content: string }[]) {
+    return markInterruptions(
+      msgs.map((m) => ({ seq: m.seq, role: m.role, content: m.content })),
+      this.interruptedSeqs,
+    );
+  }
+
+  /** 시험 확인용 기록 (Railway 로그): 감정·잘한 행동·근거·판단에 걸린 시간 */
+  private judgeSummary(emotion: number, behaviors: readonly BehaviorTag[], reason: string, t0: number) {
+    const tags = behaviors.map((b) => BEHAVIOR_LABELS[b]).join(",") || "-";
+    return `감정 ${emotion} · 잘한 행동 ${tags} · ${Date.now() - t0}ms · ${reason}`;
+  }
+
+  /**
+   * 쉬운 설명: AI 고객 피드백을 '지금 상황 전체' 한 벌(마무리·잘한 행동·감정·경고 규칙)로 만들어,
+   *   지난번과 달라졌으면 통화 지시문을 '처음 지시문 + 이 피드백'으로 통째로 새로 씁니다(session.update).
+   *   대화 기록은 그대로 남고, 지난 피드백(예: '끊겠다고 경고하세요')은 남지 않습니다.
+   */
+  private applyFeedback(emotion: number, rage: RageStage, behaviors: readonly BehaviorTag[]): boolean {
+    const text = buildLiveFeedbackParts({ emotion, rage, behaviors, wrapUp: Boolean(this.resolvedAt) }).join("\n\n");
+    if (text === this.lastFeedback) return false;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    this.lastFeedback = text;
+    ws.send(
+      JSON.stringify({
+        type: "session.update",
+        session: { type: "realtime", instructions: `${this.baseInstructions}\n\n${text}` },
+      }),
+    );
+    return true;
+  }
+
+  /** 통화 중인 AI 고객에게 '그 순간'의 안내(시스템 메시지)를 보냄. 지금은 말 끊김 안내에만 씀. 고객 말로 읽히지 않고 다음 답변에만 반영됨 */
   private sendSystem(text: string) {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -324,6 +387,57 @@ class SidebandSession {
         item: { type: "message", role: "system", content: [{ type: "input_text", text }] },
       }),
     );
+  }
+
+  /** 판단 후 대답: AI 고객에게 '이제 대답하세요' 신호 */
+  private requestReply() {
+    const ws = this.ws;
+    if (this.ended || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: "response.create" }));
+  }
+
+  /**
+   * 쉬운 설명: '판단 후 대답' (시험 기능). 상담원 말이 글자로 확정되면
+   *   ① 판단 AI가 그 말을 듣고 난 고객 감정·잘한 행동을 먼저 판단하고 ② 피드백(지시문)을 고친 뒤 ③ AI 고객에게 대답하라고 합니다.
+   *   판단이 PRE_JUDGE_TIMEOUT_MS 넘게 걸리거나 실패하면 기다리지 않고 대답시킵니다(이때는 바로 대답 방식처럼 대답 뒤에 판단).
+   *   판단하는 사이 상담원이 또 말하면(번호가 바뀜, 또는 지금 말하는 중) 이 판단은 버리고 다음 말에서 다시 합니다.
+   */
+  private async judgeThenReply(gen: number) {
+    await this.writeChain.catch(() => {}); // 방금 상담원 말이 저장될 때까지
+    if (gen !== this.replyGen || this.ended) return;
+    const t0 = Date.now();
+    const judged = this.preJudge().catch((e) => {
+      log(this.session.id, "pre-judge failed", String(e));
+      return null;
+    });
+    const result = await Promise.race([judged, sleep(PRE_JUDGE_TIMEOUT_MS).then(() => "timeout" as const)]);
+    if (gen !== this.replyGen || this.ended) return;
+    if (this.openSegment) return; // 상담원이 다시 말하는 중 → 그 말이 끝나면 다시 판단
+    if (result && result !== "timeout") {
+      this.preJudged = { emotion: result.emotion };
+      this.rageSent = result.rage;
+      this.applyFeedback(result.emotion, result.rage, result.behaviors);
+      log(this.session.id, "judge(before reply)", this.judgeSummary(result.emotion, result.behaviors, result.reason, t0));
+    } else {
+      log(this.session.id, "judge(before reply) skipped", result === "timeout" ? `${PRE_JUDGE_TIMEOUT_MS}ms 넘음` : "실패");
+    }
+    this.requestReply();
+  }
+
+  /** 판단 후 대답: 상담원의 마지막 말까지 보고 '고객이 곧 대답할 감정'·잘한 행동·경고 단계를 정함 */
+  private async preJudge() {
+    const msgs = await getMessages(this.session.id);
+    const { state, usage } = await classifyCustomerState(this.content, this.judgeLines(msgs), this.emotion, { beforeReply: true });
+    void addUsage(this.session.id, usage).catch(() => {});
+    const lastLearner = msgs.filter((m) => m.role === "learner").at(-1);
+    let emotion = state.emotion;
+    if (lastLearner && this.interruptedSeqs.has(lastLearner.seq)) {
+      emotion = holdEmotionAfterInterruption(emotion, this.emotion, lastLearner.content);
+    }
+    // 쉬운 설명: 경고 단계는 '지금까지 고객 감정들 + 곧 할 대답의 감정'으로 계산합니다(바로 대답 방식보다 한 턴 빨리 경고).
+    const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion);
+    const rage = rageStageFor([...earlier, emotion], this.learnerTurns, this.content.persona.initialEmotion);
+    return { emotion, rage, behaviors: state.behaviors, reason: state.reason };
   }
 
   /** 고객의 마지막 말이 다 재생되도록 잠시 기다렸다가 종료 */
@@ -385,9 +499,12 @@ export async function attachSideband(sessionId: string, callId: string) {
   const { data: c } = await db.from("cohorts").select("*").eq("id", session.cohort_id).single();
   const cohort = c as CohortRow;
   const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
-  const learnerTurns = (await getMessages(session.id)).filter((m) => m.role === "learner").length;
+  const prev = await getMessages(session.id);
+  const learnerTurns = prev.filter((m) => m.role === "learner").length;
+  // 쉬운 설명: 웹앱(voice/route.ts)이 통화를 열 때 넣은 것과 같은 '처음 지시문'(감정 안내 빼고). 피드백을 바꿀 때마다 이 뒤에 최신 피드백을 붙입니다.
+  const baseInstructions = buildCustomerInstructions(content, "voice") + buildReconnectBlock(prev);
 
-  const sb = new SidebandSession(session, callId, content, cohort.time_limit_sec ?? content.timeLimitSec, learnerTurns);
+  const sb = new SidebandSession(session, callId, content, cohort.time_limit_sec ?? content.timeLimitSec, learnerTurns, baseInstructions);
   registry.set(sessionId, sb);
   sb.start();
 }
