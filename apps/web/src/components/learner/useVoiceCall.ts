@@ -8,6 +8,7 @@
  *     (2026-12-24) OpenAI 실시간: "네", "아 그러시군요" 같은 맞장구에는 고객이 멈추지 않습니다(OpenAI 자동 멈춤은 꺼 둠).
  *     ① 마이크 소리 크기를 직접 재서, 상담원 목소리가 계속 이어질 때만 고객 목소리를 멈춥니다(OpenAI가 재는 말한 시간은
  *        말 뒤 조용한 시간까지 포함해 "네"도 1.6초로 잡혀서 쓰지 않음). ② 그 전에 말이 끝났어도 글자가 맞장구가 아니면 그때 멈춥니다.
+ *     ③ 길게 늘인 맞장구("아 네네~")에 고객 목소리가 멈춰 버렸으면, 글자가 맞장구로 나올 때 고객이 하던 말을 이어 가게 합니다.
  *     대답할지는 상시 서버가 글자를 보고 정합니다(맞장구면 대답 안 함).
  *     [음소거]를 누르면 내 마이크만 꺼져서, 옆 사람과 이야기하거나 설명할 때 고객이 듣지 않습니다.
  *     시나리오 발화 모델이 GPT-Live·Gemini Live 면 liveVoiceClient.ts 로 연결하고, 확정된 말을 서버(voice-turn)로
@@ -19,6 +20,10 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BACKCHANNEL_MAX_MS, INTERRUPTED_DIRECTIVE, isBackchannel } from "@inhub/shared";
+
+/** 맞장구 때문에 고객 말이 잠깐 멈췄을 때, 이어서 말하게 하는 짧은 안내 */
+const BACKCHANNEL_RESUME_NOTE =
+  "(상담원이 맞장구를 쳐서 당신 말이 잠깐 멈췄습니다. 처음부터 다시 말하지 말고, 멈춘 곳에서 하던 말을 짧게 이어서 마무리하세요.)";
 import { connectGemini, connectGptLive, type LiveConnection, type LiveHandlers } from "./liveVoiceClient";
 
 type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
@@ -200,16 +205,19 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
       let customerResponding = false;
       /** 고객 말 도중에 시작된 상담원 말(OpenAI 항목 번호). 글자가 나오면 맞장구인지 확인 */
       const overlapItems = new Set<string>();
-      const cutCustomer = () => {
+      /** 고객 목소리를 멈추게 만든 상담원 말(항목 번호). 글자가 맞장구로 나오면 고객이 하던 말을 이어 가게 함 */
+      const cutItems = new Set<string>();
+      const cutCustomer = (itemId?: string) => {
         if (dc.readyState !== "open" || !(customerAudio || customerResponding)) return;
         dc.send(JSON.stringify({ type: "response.cancel" }));
         dc.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+        if (itemId) cutItems.add(itemId);
       };
       // 쉬운 설명: 마이크 소리 크기 재기. 50ms마다 재서, 조용할 때의 소리로 '잡음 수준'을 익히고 그보다 확실히 크면 '말하는 중'.
       //   소리 장치를 못 쓰면(브라우저가 막음) 예전처럼 시간으로만 판단합니다.
       let level = 0;
       let noiseFloor = 0.003;
-      let watching: { voicedMs: number; silentMs: number } | null = null;
+      let watching: { voicedMs: number; silentMs: number; itemId?: string } | null = null;
       try {
         const ctx = new AudioContext();
         void ctx.resume().catch(() => {});
@@ -234,8 +242,9 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             watching.silentMs = 0;
           } else watching.silentMs += 50;
           if (watching.voicedMs >= BACKCHANNEL_MAX_MS) {
+            const itemId = watching.itemId;
             watching = null;
-            cutCustomer();
+            cutCustomer(itemId);
           } else if (watching.silentMs >= 300) watching = null;
         }, 50);
         levelRef.current = { ctx, timer };
@@ -265,12 +274,12 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             if (customerAudio || customerResponding) {
               if (itemId) overlapItems.add(itemId);
               if (levelRef.current?.ctx.state === "running") {
-                watching = { voicedMs: 0, silentMs: 0 };
+                watching = { voicedMs: 0, silentMs: 0, itemId };
               } else {
                 // 소리 크기를 못 재면 시간으로: 말이 끝났다는 신호 없이 1.5초가 지나면 멈춤
                 cutTimer = setTimeout(() => {
                   cutTimer = null;
-                  cutCustomer();
+                  cutCustomer(itemId);
                 }, 1500);
               }
             }
@@ -291,7 +300,19 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             setLiveLearner("");
             // 쉬운 설명: 고객 말 도중의 짧은 말이 글자로 나왔는데 맞장구가 아니면(예: "잠시만요") 그때 고객 목소리를 멈춥니다.
             const c = ev as { item_id?: string; transcript?: string };
-            if (c.item_id && overlapItems.delete(c.item_id) && c.transcript?.trim() && !isBackchannel(c.transcript)) cutCustomer();
+            const wasCut = !!c.item_id && cutItems.delete(c.item_id);
+            if (c.item_id && overlapItems.delete(c.item_id) && c.transcript?.trim()) {
+              if (!isBackchannel(c.transcript)) cutCustomer();
+              else if (wasCut && dc.readyState === "open") {
+                // 쉬운 설명: 길게 늘인 맞장구("아 네네~")에 고객 목소리가 멈춰 버렸으면, 고객이 하던 말을 이어 가게 합니다
+                //   (12/24 시험: 멈춘 채 조용해져서 상담원이 다음 말을 해야 했음). 상시 서버는 맞장구에는 대답 신호를 안 보내므로 여기서 보냄.
+                dc.send(JSON.stringify({
+                  type: "conversation.item.create",
+                  item: { type: "message", role: "system", content: [{ type: "input_text", text: BACKCHANNEL_RESUME_NOTE }] },
+                }));
+                dc.send(JSON.stringify({ type: "response.create" }));
+              }
+            }
             break;
           }
           case "output_audio_buffer.started":
