@@ -6,8 +6,8 @@
  * 리뷰 포인트: 수강생이 머뭇거려도 AI가 바로 끼어들지 않도록, 시나리오의 '기다려 주는 정도'(voice.waitForLearner)를
  *         OpenAI 말 끝 판단 설정(semantic_vad)으로 넘깁니다. 기본은 '느긋하게'입니다.
  *         다시 연결할 때 지금까지의 대화를 AI 고객에게 알려줘서 처음부터 다시 시작하지 않게 하는 부분을 확인하세요.
- *         시나리오 발화 모델이 GPT-Live·Gemini Live 면 위쪽에서 갈라져 lib/liveVoice.ts 로 연결하고,
- *         상시 서버(worker)는 붙이지 않습니다. 기존 OpenAI 실시간 연결 코드는 바뀌지 않았습니다.
+ *         시나리오 발화 모델이 GPT-Live·Gemini Live 면 위쪽에서 갈라져 lib/liveVoice.ts 로 연결합니다.
+ *         GPT-Live 는 상시 서버가 GPT-Live 사이드밴드로 붙고(2026-12-24), Gemini 는 붙이지 않습니다. 기존 OpenAI 실시간 연결 코드는 바뀌지 않았습니다.
  * =====================
  */
 import { createHash } from "node:crypto";
@@ -16,7 +16,7 @@ import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { getMessages, getOwnSession, hangupCall, loadScenarioContent } from "@/lib/domain";
 import { serverEnv } from "@/lib/env";
-import { buildLiveInstructions, createGeminiToken, openGptLiveCall } from "@/lib/liveVoice";
+import { attachGptLiveSideband, buildLiveInstructions, createGeminiToken, openGptLiveCall } from "@/lib/liveVoice";
 
 export const maxDuration = 30;
 
@@ -65,8 +65,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
     const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
 
-    // 쉬운 설명: 발화 모델이 GPT-Live 면 여기서 따로 연결하고 끝냅니다. 상시 서버(worker)는 붙이지 않고,
-    //   대화 기록·감정 판단은 브라우저가 voice-turn 창구로 보내 처리합니다. (아래 OpenAI 실시간 방식은 그대로)
+    // 쉬운 설명: 발화 모델이 GPT-Live 면 여기서 따로 연결하고 끝냅니다. (아래 OpenAI 실시간 방식은 그대로)
+    //   (2026-12-24) 상시 서버가 GPT-Live 사이드밴드로 옆에 붙어 기록·감정 판단·피드백을 합니다.
+    //   붙었는지는 응답 머리글 X-Inhub-Sideband 로 브라우저에 알려 주고, 못 붙었으면 브라우저가 voice-turn 창구로 처리합니다.
     const provider = speechProviderFor(content.voice.model);
     if (provider === "gemini") throw new HttpError(400, "Gemini Live 는 이 방식으로 연결하지 않습니다. 화면을 새로고침해 주세요.");
     if (provider === "gpt-live") {
@@ -75,8 +76,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         await adminClient().from("sessions").update({ openai_call_id: null }).eq("id", session.id);
       }
       const liveInstructions = await buildLiveInstructions(session, content);
-      const sdp = await openGptLiveCall({ offer, model: content.voice.model, instructions: liveInstructions, content, userId: u.id });
-      return new Response(sdp, { headers: { "Content-Type": "application/sdp" } });
+      const { sdp, liveSessionId } = await openGptLiveCall({ offer, model: content.voice.model, instructions: liveInstructions, content, userId: u.id });
+      const sideband = await attachGptLiveSideband(session.id, liveSessionId);
+      return new Response(sdp, { headers: { "Content-Type": "application/sdp", "X-Inhub-Sideband": sideband ? "1" : "0" } });
     }
 
     // 쉬운 설명: 통화를 시작(또는 재연결)할 때의 고객 감정을 지시문 끝에 붙입니다. 통화 중 감정이 바뀌면 worker 가 따로 알려 줍니다.
