@@ -72,6 +72,8 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
       // 쉬운 설명: 끼어들기 상태. pending = 고객 말 도중에 수강생이 끼어듦(수강생 말 확정 전),
       //   learnerDone = 그 수강생 말이 확정됨 → 다음 고객 말을 서버에 보낼 때 '끼어든 뒤'라고 알려 감정 판단에 반영.
       let interrupt: "none" | "pending" | "learnerDone" = "none";
+      // 쉬운 설명: 이번 연결에서 AI 고객에게 마지막으로 건넨(또는 건넬 필요 없던) 피드백 글. 같은 글을 되풀이해 보내지 않으려고 기억합니다.
+      let lastFeedback: string | null = null;
       const handlers: LiveHandlers = {
         onInterrupted: () => {
           if (interrupt !== "none") return;
@@ -100,9 +102,24 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ role, content, afterInterruption }),
               });
-              const j = (await res.json().catch(() => ({}))) as { directives?: string[]; error?: string };
+              const j = (await res.json().catch(() => ({}))) as {
+                feedback?: string[];
+                shouldSend?: boolean;
+                behaviors?: string[];
+                emotion?: number;
+                reason?: string;
+                error?: string;
+              };
               if (!res.ok) return console.warn("voice-turn failed", j.error);
-              for (const d of j.directives ?? []) liveRef.current?.inject(d);
+              if (!j.feedback) return;
+              // 쉬운 설명: 시험 확인용 기록 (개발자 도구 Console). 판단 AI가 본 감정·잘한 행동·근거.
+              console.info("[AI 고객 피드백] 감정", j.emotion, "잘한 행동", j.behaviors, "근거", j.reason);
+              // 쉬운 설명: 지난번에 보낸 피드백과 글이 달라졌을 때만 보냅니다(첫 판단은 서버의 shouldSend 를 따름).
+              //   좋은 응대 안내가 빠진 경우도 '달라짐'이라 다시 보내서, 지난 '방금 사과했어요' 안내가 남지 않게 합니다.
+              const key = j.feedback.join("\n\n");
+              const changed = lastFeedback === null ? Boolean(j.shouldSend) : key !== lastFeedback;
+              lastFeedback = key;
+              if (changed) for (const d of j.feedback) liveRef.current?.inject(d);
             } catch (e) {
               console.warn("voice-turn error", e);
             }

@@ -67,6 +67,10 @@ function classify(h: Record<string, unknown>) {
     endConversation: /(안녕히|수고하세요)/.test(c) || e >= 4,
     learnerClosing: /좋은 하루/.test(l),
     handoffAccepted: /기다릴게요/.test(c),
+    behaviors: [
+      ...(/죄송/.test(l) && /(처리|해 드리|바로|오늘)/.test(l) ? ["apology_solution"] : []),
+      ...(/(불편하셨|속상하셨|급하셨|번거로우셨)/.test(l) ? ["empathy"] : []),
+    ],
     reason: "가짜 판단",
   };
 }

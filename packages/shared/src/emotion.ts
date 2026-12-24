@@ -15,6 +15,18 @@ export function emotionLabel(level: number | null | undefined): string {
   return EMOTION_LABELS[Math.max(0, Math.min(MAX_EMOTION, Math.round(level)))];
 }
 
+/**
+ * 쉬운 설명: 상담원의 '잘한 행동' 태그 (2026-12-24 사용자 결정: 사과+해결책, 공감 두 가지만).
+ *   판단 AI가 상담원의 마지막 말에서 고르고, 고르면 통화 중인 AI 고객에게 '그 점을 인정하라'는 피드백을 보냅니다.
+ *   못한 행동(반말·핑계·반복 등)은 따로 태그 없이 감정 판단 규칙이 이미 반영합니다.
+ */
+export const BEHAVIOR_TAGS = ["apology_solution", "empathy"] as const;
+export type BehaviorTag = (typeof BEHAVIOR_TAGS)[number];
+export const BEHAVIOR_LABELS: Record<BehaviorTag, string> = {
+  apology_solution: "사과+해결책",
+  empathy: "공감 표현",
+};
+
 /** 매 고객 발화 직후 판단하는 고객 상태 */
 export const CustomerStateSchema = z.object({
   /** 0(차분)~4(매우 화남) */
@@ -27,10 +39,17 @@ export const CustomerStateSchema = z.object({
   learnerClosing: z.boolean(),
   /** 상담원이 다른 담당자·부서로 연결하거나 회신을 약속했고, 고객이 받아들였는가 */
   handoffAccepted: z.boolean(),
+  /** 상담원의 마지막 말에서 보인 잘한 행동 (없으면 빈 배열) */
+  behaviors: z.array(z.enum(BEHAVIOR_TAGS)),
   /** 판단 근거 한 줄 */
   reason: z.string(),
 });
 export type CustomerState = z.infer<typeof CustomerStateSchema>;
+
+/** 판단 AI 호출이 실패했을 때 쓰는 기본값 (직전 감정 유지, 아무것도 판단하지 않음) */
+export function fallbackCustomerState(prevEmotion: number): CustomerState {
+  return { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, behaviors: [], reason: "판단 실패" };
+}
 
 export function clampEmotion(n: number): number {
   if (!Number.isFinite(n)) return 1;

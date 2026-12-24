@@ -10,8 +10,11 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import {
   buildClassifierPrompt,
+  checkBehaviors,
   clampEmotion,
   CustomerStateSchema,
+  fallbackCustomerState,
+  INTERRUPT_MARK,
   ScenarioContentSchema,
   type CustomerState,
   type MessageRow,
@@ -94,18 +97,19 @@ export async function classifyCustomerState(
   content: ScenarioContent,
   lines: TranscriptLine[],
   prevEmotion: number,
+  /** beforeReply: '판단 후 대답'에서 고객이 대답하기 전에 판단할 때 (prompt.ts buildClassifierPrompt) */
+  opts?: { beforeReply?: boolean },
 ): Promise<{ state: CustomerState; usage: Record<string, number> }> {
   const res = await openai.responses.parse({
     model: env.classifierModel,
     ...(env.reasoningEffort ? { reasoning: { effort: env.reasoningEffort } } : {}),
-    input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion),
+    input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion, opts),
     text: { format: zodTextFormat(CustomerStateSchema, "customer_state") },
   });
   const p = res.output_parsed;
   return {
-    state: p
-      ? { ...p, emotion: clampEmotion(p.emotion) }
-      : { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, reason: "판단 실패" },
+    // 쉬운 설명: '잘한 행동' 태그는 코드로 한 번 더 거릅니다(사과하는 말이 실제로 있는지 등, flow.ts checkBehaviors)
+    state: p ? checkBehaviors({ ...p, emotion: clampEmotion(p.emotion) }, lines, INTERRUPT_MARK) : fallbackCustomerState(prevEmotion),
     usage: { text_input_tokens: res.usage?.input_tokens ?? 0, text_output_tokens: res.usage?.output_tokens ?? 0 },
   };
 }

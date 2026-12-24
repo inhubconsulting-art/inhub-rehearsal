@@ -17,7 +17,11 @@ import {
   EMOTION_LABELS,
   INDUSTRIES,
   INDUSTRY_LABELS,
+  REPLY_TIMINGS,
+  REPLY_TIMING_LABELS,
+  type ReplyTiming,
   SCENARIO_TYPES,
+  speechProviderFor,
   SCENARIO_TYPE_LABELS,
   type ScenarioContent,
   SPEECH_MODELS,
@@ -269,6 +273,26 @@ export function ScenarioEditor({
               {WAIT_FOR_LEARNER.map((w) => (
                 <option key={w} value={w}>
                   {WAIT_FOR_LEARNER_LABELS[w]}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {/* 쉬운 설명: 시험 기능(2026-12-24). '판단 후 대답'은 OpenAI 실시간 발화 모델에서만 동작합니다. */}
+          <Field
+            label="AI 고객 대답 방식 (음성 · 시험 중)"
+            hint={
+              speechProviderFor(c.voice.model) === "openai"
+                ? "'판단 후 대답'은 상담원 말을 먼저 판단하고 그 감정으로 대답합니다. 더 정확하지만 대답 전에 1~3초 멈춥니다."
+                : "지금 고른 발화 모델(GPT-Live·Gemini)은 '바로 대답'으로만 동작합니다."
+            }
+          >
+            <Select
+              value={c.voice.replyTiming ?? "instant"}
+              onChange={(e) => set("voice", { ...c.voice, replyTiming: e.target.value as ReplyTiming })}
+            >
+              {REPLY_TIMINGS.map((r) => (
+                <option key={r} value={r}>
+                  {REPLY_TIMING_LABELS[r]}
                 </option>
               ))}
             </Select>

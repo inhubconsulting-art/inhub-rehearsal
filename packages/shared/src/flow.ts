@@ -63,6 +63,22 @@ export function holdEmotionAfterInterruption(emotion: number, prevEmotion: numbe
   return Math.max(emotion, prevEmotion);
 }
 
+/**
+ * 판단 AI가 고른 '잘한 행동' 태그를 코드로 한 번 더 거름 (2026-12-24).
+ * 쉬운 설명: 시뮬레이터 시험에서 판단 AI가 사과하는 말이 없는데도 '사과+해결책'을 붙이는 일이 잦았습니다.
+ *   그래서 상담원의 마지막 말에 사과하는 말(죄송·사과·미안·송구)이 실제로 없으면 '사과+해결책'을 뺍니다.
+ *   끼어든 말([상담원이 고객 말을 끊고 말함] 표시가 붙은 줄)이면 태그를 모두 뺍니다.
+ *   lines 는 판단 AI에게 보낸 대화 글 그대로(끼어들기 표시 포함)를 넘깁니다.
+ */
+const APOLOGY_WORDS = /(죄송|사과|미안|송구)/;
+export function checkBehaviors(state: CustomerState, lines: { role: string; content: string }[], interruptMark: string): CustomerState {
+  const last = lines.filter((l) => l.role === "learner").at(-1)?.content ?? "";
+  let behaviors = [...new Set(state.behaviors ?? [])];
+  if (!last || last.startsWith(interruptMark)) behaviors = [];
+  if (!APOLOGY_WORDS.test(last)) behaviors = behaviors.filter((b) => b !== "apology_solution");
+  return { ...state, behaviors };
+}
+
 /** 이 감정 이상인 고객은 경고 없이 대화를 끝내지 않음 ('화남') */
 export const ANGRY_EMOTION = 3;
 

@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import {
   buildCustomerInstructions,
   buildEmotionDirective,
+  buildReconnectBlock,
   voicesForModel,
   type ScenarioContent,
   type WaitForLearner,
@@ -29,11 +30,7 @@ export async function buildLiveInstructions(session: SessionRow, content: Scenar
     buildCustomerInstructions(content, "voice") +
     `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion, { voice: true })}`;
   // 쉬운 설명: 이미 주고받은 말이 있으면 다시 연결된 것이므로, 지금까지의 대화를 알려 이어서 말하게 합니다.
-  const prev = await getMessages(session.id);
-  if (prev.length) {
-    const transcript = prev.map((m) => `${m.role === "learner" ? "상담원" : "고객(당신)"}: ${m.content}`).join("\n");
-    instructions += `\n\n# 통화가 잠시 끊겼다가 다시 연결되었습니다\n지금까지의 대화:\n${transcript}\n\n다시 연결된 것을 짧게 언급하고 대화를 이어가세요. 처음 용건을 다시 말하지 마세요.`;
-  }
+  instructions += buildReconnectBlock(await getMessages(session.id));
   return instructions;
 }
 

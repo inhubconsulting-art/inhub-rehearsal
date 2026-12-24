@@ -17,11 +17,14 @@ import { randomUUID } from "node:crypto";
 import {
   analyzeConversation,
   buildClassifierPrompt,
+  checkBehaviors,
+  INTERRUPT_MARK,
   buildCustomerInstructions,
   buildEvaluationPrompt,
   clampEmotion,
   CustomerStateSchema,
   decideTurnOutcome,
+  fallbackCustomerState,
   rageStageFor,
   EvaluationResultSchema,
   gradeFromScore,
@@ -316,10 +319,10 @@ export async function runSession(args: {
         const parsed = res.parsed as CustomerState | null;
         if (parsed) {
           t.rawEmotion = parsed.emotion;
-          state = { ...parsed, emotion: clampEmotion(parsed.emotion) };
+          state = checkBehaviors({ ...parsed, emotion: clampEmotion(parsed.emotion) }, lines, INTERRUPT_MARK);
         } else {
           t.classifierFailed = true;
-          state = { emotion: prevEmotion, resolved: false, endConversation: false, learnerClosing: false, handoffAccepted: false, reason: "판단 실패" };
+          state = fallbackCustomerState(prevEmotion);
         }
       } catch (e) {
         // 서비스에서는 이 경우 전체 턴이 오류 처리됨(고객 답변은 이미 저장됨)
