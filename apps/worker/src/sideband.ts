@@ -17,7 +17,9 @@
  *     대화 내용은 그대로 남습니다. 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내가 ②에 들어갑니다.
  *     '끊는 말' 안내를 보낸 뒤에는 고객이 실제로 끊는 말을 했을 때만 통화를 끝냅니다(flow.ts).
  *     말 끊김 쪽지는 '그 한 번'만 쓰고 다음 고객 대답이 끝나면 대화 기록에서 지웁니다(쌓이면 매번 따지던 문제).
- *     1초 미만·4자 이하로 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않고, 재생 중인지는 OpenAI 실제 재생 신호로 판단합니다.
+ *     0.7초 미만·4자 이하로 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않고, 재생 중인지는 OpenAI 실제 재생 신호로 판단합니다.
+ *     (2026-12-24) OpenAI 자동 대답·자동 멈춤을 껐습니다. 상담원 말이 끝나면 여기서 '대답하세요'(response.create)를 보내고,
+ *     고객 말 도중의 0.7초 미만 맞장구에는 대답하지 않습니다(고객은 하던 말을 계속). 고객 목소리를 멈추는 건 브라우저가 합니다.
  *     시나리오가 '판단 후 대답'(voice.replyTiming=afterJudge, 시험 기능)이면 상담원 말이 끝나자마자 먼저 판단하고,
  *     피드백을 고친 뒤 AI 고객에게 대답하라고 신호(response.create)를 보냅니다. 판단이 3초 넘게 걸리면 기다리지 않고 대답시킵니다.
  * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 마지막 말이 다 들릴 만큼 기다렸다 끊기,
@@ -26,6 +28,7 @@
  */
 import WebSocket from "ws";
 import {
+  BACKCHANNEL_MAX_MS,
   BEHAVIOR_LABELS,
   buildCustomerInstructions,
   buildLiveFeedbackParts,
@@ -58,8 +61,8 @@ import { env } from "./env";
 
 /** 판단 후 대답: 판단을 기다리는 최대 시간. 넘으면 판단 없이 대답시킵니다(고객이 멍하니 멈춰 있지 않게) */
 const PRE_JUDGE_TIMEOUT_MS = 3000;
-/** 이보다 짧게 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않음 */
-const MIN_INTERRUPT_MS = 1000;
+/** 이보다 짧게 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않음. 브라우저가 고객 목소리를 멈추는 기준과 같은 값(scenario.ts) */
+const MIN_INTERRUPT_MS = BACKCHANNEL_MAX_MS;
 
 /**
  * 음성 통화 사이드밴드.
@@ -98,6 +101,8 @@ class SidebandSession {
   private interruptNoteSeq = 0;
   /** 고객 말 도중에 시작된 수강생 말 (OpenAI item_id) */
   private interruptItems = new Set<string>();
+  /** 고객 말 도중 짧게 낸 맞장구 소리(OpenAI 항목 번호). 고객이 여기에 대답하지 않게 함 */
+  private backchannelItems = new Set<string>();
   /** 끼어든 수강생 말의 DB 순번 (감정 판단 글에 표시) */
   private interruptedSeqs = new Set<number>();
   private segmentsSaving: Promise<void> | null = null;
@@ -215,7 +220,10 @@ class SidebandSession {
           this.segments.push({ ...seg, end_ms: ev.audio_end_ms });
           // 쉬운 설명: 1초도 안 되는 소리(맞장구·잡음)였으면 끼어들기로 보지 않고 쪽지도 바로 지웁니다.
           if (seg.during_ai && ev.audio_end_ms - seg.start_ms < MIN_INTERRUPT_MS) {
-            if (ev.item_id) this.interruptItems.delete(ev.item_id);
+            if (ev.item_id) {
+              this.interruptItems.delete(ev.item_id);
+              this.backchannelItems.add(ev.item_id);
+            }
             this.deleteInterruptNote();
           }
         }
@@ -242,13 +250,20 @@ class SidebandSession {
 
       case "input_audio_buffer.committed":
         if (ev.item_id) this.pendingUserItems.add(ev.item_id);
+        // 쉬운 설명: 자동 대답을 꺼 두었으므로(scenario.ts turnDetectionFor) 상담원 말이 끝나면 여기서 '대답하세요'를 보냅니다.
+        //   고객 말 도중의 짧은 맞장구면 대답하지 않습니다(고객은 하던 말을 계속). '판단 후 대답'이면 글자로 바뀐 뒤 판단하고 대답합니다.
+        if (!this.afterJudge && !(ev.item_id && this.backchannelItems.has(ev.item_id))) this.requestReply();
         break;
 
       // 쉬운 설명: 수강생 말이 글자로 바뀌면 저장합니다.
       case "conversation.item.input_audio_transcription.completed": {
         if (ev.item_id) this.pendingUserItems.delete(ev.item_id);
         const text = String(ev.transcript ?? "").trim();
-        if (text) {
+        const backchannel = !!ev.item_id && this.backchannelItems.delete(ev.item_id);
+        if (text && backchannel) {
+          // 쉬운 설명: 고객 말 도중의 맞장구("네", "아~")는 기록만 하고, 상담원 차례로 세지 않고 대답·판단도 하지 않습니다.
+          void this.enqueue(() => appendMessage(this.session.id, "learner", text));
+        } else if (text) {
           this.learnerTurns += 1;
           if (this.resolvedAt) this.learnerTurnsSinceWrapUp += 1;
           let interrupted = !!ev.item_id && this.interruptItems.delete(ev.item_id);
@@ -263,7 +278,7 @@ class SidebandSession {
           });
           // 쉬운 설명: '판단 후 대답'이면 여기서 먼저 판단하고, 피드백을 고친 뒤 AI 고객에게 대답하라고 합니다.
           if (this.afterJudge) void this.judgeThenReply(++this.replyGen);
-        } else if (this.afterJudge) {
+        } else if (this.afterJudge && !backchannel) {
           this.requestReply(); // 글자로 못 바꿨으면 판단 없이 바로 대답
         }
         // 쉬운 설명: 수강생 말을 글자로 바꾸는 데 든 사용량(전사 비용)도 누적합니다.
@@ -283,10 +298,12 @@ class SidebandSession {
         break;
       }
 
-      case "conversation.item.input_audio_transcription.failed":
+      case "conversation.item.input_audio_transcription.failed": {
         if (ev.item_id) this.pendingUserItems.delete(ev.item_id);
-        if (this.afterJudge) this.requestReply(); // 글자로 못 바꿨으면 판단 없이 바로 대답
+        const backchannel = !!ev.item_id && this.backchannelItems.delete(ev.item_id);
+        if (this.afterJudge && !backchannel) this.requestReply(); // 글자로 못 바꿨으면 판단 없이 바로 대답
         break;
+      }
 
       // 쉬운 설명: AI 고객 말이 끝나면 그 글자를 저장합니다.
       case "response.output_audio_transcript.done":
@@ -462,10 +479,13 @@ class SidebandSession {
     ws.send(JSON.stringify({ type: "conversation.item.delete", item_id: id }));
   }
 
-  /** 판단 후 대답: AI 고객에게 '이제 대답하세요' 신호 */
+  /** AI 고객에게 '이제 대답하세요' 신호 (자동 대답을 꺼 두었으므로 모든 대답은 이 신호로 시작) */
   private requestReply() {
     const ws = this.ws;
     if (this.ended || !ws || ws.readyState !== WebSocket.OPEN) return;
+    // 쉬운 설명: 상담원이 끼어들었는데 고객 대답이 아직 만들어지는 중이면, 그 대답을 먼저 멈추고 새로 대답하게 합니다
+    //   (브라우저도 멈추라고 보내지만, 순서가 엇갈려 '이미 대답 중' 오류가 나지 않게 한 번 더).
+    if (this.aiResponding) ws.send(JSON.stringify({ type: "response.cancel" }));
     ws.send(JSON.stringify({ type: "response.create" }));
   }
 

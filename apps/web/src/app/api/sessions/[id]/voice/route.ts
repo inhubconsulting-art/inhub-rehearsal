@@ -107,7 +107,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           //   고객이 말하는 도중에 수강생이 말하면 고객이 말을 멈춥니다. 얼마나 기다렸다가 답할지는
           //   시나리오의 '수강생이 머뭇거릴 때' 설정(voice.waitForLearner)을 따릅니다.
           //   '판단 후 대답'(voice.replyTiming, 시험 기능)이면 자동 대답을 끄고 worker 가 판단 뒤 대답시킵니다.
-          turn_detection: turnDetectionFor(content.voice.waitForLearner, content.voice.replyTiming),
+          turn_detection: turnDetectionFor(content.voice.waitForLearner),
         },
         output: { voice: content.voice.voice },
       },

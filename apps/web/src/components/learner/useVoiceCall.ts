@@ -5,6 +5,8 @@
  *     처리합니다.
  *     수강생 말은 '실시간' 방식입니다: 통화가 연결되면 마이크가 바로 켜지고, 말을 멈추면 고객이 알아서 답합니다
  *     (자동 말 끝 감지: api/sessions/[id]/voice/route.ts). 고객이 말하는 도중에 말하면 고객이 말을 멈춥니다(끼어들기).
+ *     (2026-12-24) OpenAI 실시간: "네", "아~" 같은 짧은 맞장구(0.7초 미만)에는 고객이 멈추지 않고, 그보다 길게 말할 때만
+ *     여기서 고객 목소리를 멈춥니다(OpenAI 자동 멈춤은 꺼 둠. 대답 신호는 상시 서버가 보냄).
  *     [음소거]를 누르면 내 마이크만 꺼져서, 옆 사람과 이야기하거나 설명할 때 고객이 듣지 않습니다.
  *     시나리오 발화 모델이 GPT-Live·Gemini Live 면 liveVoiceClient.ts 로 연결하고, 확정된 말을 서버(voice-turn)로
  *     보내 저장·감정 판단을 합니다(기존 OpenAI 실시간은 상시 서버가 이 일을 함).
@@ -14,7 +16,7 @@
  * =====================
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { INTERRUPTED_DIRECTIVE } from "@inhub/shared";
+import { BACKCHANNEL_MAX_MS, INTERRUPTED_DIRECTIVE } from "@inhub/shared";
 import { connectGemini, connectGptLive, type LiveConnection, type LiveHandlers } from "./liveVoiceClient";
 
 type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
@@ -184,6 +186,14 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
 
       // 쉬운 설명: OpenAI가 보내는 신호(누가 말하는 중인지, 실시간 자막)를 받는 통로입니다.
       const dc = pc.createDataChannel("oai-events");
+      // 쉬운 설명: 맞장구 구분용. 고객 목소리가 나오는 중/대답을 만드는 중인지, 상담원 말이 0.7초 넘게 이어지는지 봅니다.
+      let customerAudio = false;
+      let customerResponding = false;
+      let cutTimer: ReturnType<typeof setTimeout> | null = null;
+      const stopCutTimer = () => {
+        if (cutTimer) clearTimeout(cutTimer);
+        cutTimer = null;
+      };
       dc.onmessage = (e) => {
         let ev: { type: string; delta?: string };
         try {
@@ -195,9 +205,24 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
           case "input_audio_buffer.speech_started":
             setLearnerSpeaking(true);
             setLiveLearner("");
+            // 쉬운 설명: 고객이 말하는 중에 상담원이 말을 시작했으면, 0.7초 넘게 이어질 때만 고객 목소리를 멈춥니다(진짜 끼어들기).
+            //   그 전에 멈추면 맞장구로 보고 고객은 하던 말을 계속합니다.
+            stopCutTimer();
+            if (customerAudio || customerResponding) {
+              cutTimer = setTimeout(() => {
+                cutTimer = null;
+                if (dc.readyState !== "open") return;
+                dc.send(JSON.stringify({ type: "response.cancel" }));
+                dc.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+              }, BACKCHANNEL_MAX_MS);
+            }
             break;
           case "input_audio_buffer.speech_stopped":
             setLearnerSpeaking(false);
+            stopCutTimer();
+            break;
+          case "response.created":
+            customerResponding = true;
             break;
           case "conversation.item.input_audio_transcription.delta":
             setLiveLearner((t) => t + (ev.delta ?? ""));
@@ -206,10 +231,12 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             setLiveLearner("");
             break;
           case "output_audio_buffer.started":
+            customerAudio = true;
             setCustomerSpeaking(true);
             break;
           case "output_audio_buffer.stopped":
           case "output_audio_buffer.cleared":
+            customerAudio = false;
             setCustomerSpeaking(false);
             break;
           case "response.output_audio_transcript.delta":
@@ -218,7 +245,10 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
             break;
           case "response.output_audio_transcript.done":
           case "response.audio_transcript.done":
+            setLiveCustomer("");
+            break;
           case "response.done":
+            customerResponding = false;
             setLiveCustomer("");
             break;
           case "error":

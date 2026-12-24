@@ -106,15 +106,23 @@ export const REPLY_TIMING_LABELS: Record<ReplyTiming, string> = {
   afterJudge: "판단 후 대답 (시험 중 · OpenAI 실시간만, 대답 전 1~3초 멈춤)",
 };
 
+/**
+ * 쉬운 설명: 고객 말 도중 상담원 소리가 이 시간(밀리초)보다 짧으면 맞장구("네", "아~", "음")로 보고 고객 말을 끊지 않습니다
+ *   (2026-12-24 사용자 요청). 이보다 길게 이어지면 진짜 끼어들기로 보고 고객 목소리를 멈춥니다.
+ *   브라우저(useVoiceCall: 고객 목소리 멈춤)와 상시 서버(sideband: 대답 여부·끼어들기 기록)가 같은 값을 씁니다.
+ */
+export const BACKCHANNEL_MAX_MS = 700;
+
 /** OpenAI 음성 통화의 turn_detection 설정값 */
-export function turnDetectionFor(wait: WaitForLearner | undefined, replyTiming?: ReplyTiming) {
+export function turnDetectionFor(wait: WaitForLearner | undefined) {
   return {
     type: "semantic_vad" as const,
     eagerness: WAIT_TO_EAGERNESS[wait ?? "patient"],
-    // 쉬운 설명: '판단 후 대답'이면 자동 대답을 끄고, 상시 서버(worker)가 판단을 마친 뒤 대답하라고 신호를 보냅니다.
-    create_response: replyTiming !== "afterJudge",
-    // 수강생이 AI 말 도중에 끼어들면 AI가 말을 멈춤 (실제 통화처럼)
-    interrupt_response: true,
+    // 쉬운 설명: 자동 대답·자동 멈춤을 모두 끄고, 우리가 직접 정합니다 (2026-12-24, 맞장구에 고객 말이 끊기지 않게).
+    //   - 대답: 상시 서버(worker)가 상담원 말이 끝나면 '대답하세요' 신호를 보냄(맞장구면 안 보냄, '판단 후 대답'이면 판단 뒤에).
+    //   - 멈춤: 브라우저가 상담원 소리가 BACKCHANNEL_MAX_MS 넘게 이어질 때만 고객 목소리를 멈춤.
+    create_response: false,
+    interrupt_response: false,
   };
 }
 
