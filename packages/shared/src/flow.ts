@@ -52,15 +52,39 @@ export function rageStageFor(customerEmotions: (number | null | undefined)[], le
 }
 
 /**
+ * 맞장구(호응) 판별 (음성 통화, 2026-12-24 사용자 결정: "아 그러시군요" 같은 조금 긴 호응도 맞장구).
+ * 쉬운 설명: 띄어쓰기·문장부호를 빼고, 말 전체가 아래 단어들로만 이루어져 있으면 맞장구입니다.
+ *   예) "네." "어 네" "아~ 그러시군요" "네네 맞습니다" → 맞장구 / "그러셨구나, 정말 불편하셨겠어요" "잠시만요" → 아님
+ *   글자가 12자를 넘으면 맞장구로 보지 않습니다. 고객 말 도중에 나온 맞장구에는 고객이 멈추거나 대답하지 않습니다.
+ *   단어가 빠져 있으면 여기에 더하면 됩니다.
+ */
+const BACKCHANNEL_WORDS = [
+  "네", "예", "응", "어", "아", "음", "오", "흠", "아하", "에",
+  "그렇군요", "그러시군요", "그러셨군요", "그러셨구나", "그렇구나", "그러시구나", "그러세요", "그러셨어요",
+  "그렇죠", "그럼요", "그러게요", "그렇습니다", "맞아요", "맞습니다", "맞죠",
+  "알겠습니다", "알겠어요", "아이고", "저런", "어머", "세상에", "정말요", "진짜요", "그래요", "그렇네요",
+].sort((a, b) => b.length - a.length);
+const BACKCHANNEL_MAX_CHARS = 12;
+
+export function isBackchannel(text: string | null | undefined): boolean {
+  let rest = (text ?? "").replace(/[\s.,!?~…·'"“”‘’\-]/g, "");
+  if (!rest || rest.length > BACKCHANNEL_MAX_CHARS) return false;
+  while (rest) {
+    const word = BACKCHANNEL_WORDS.find((w) => rest.startsWith(w));
+    if (!word) return false;
+    rest = rest.slice(word.length);
+  }
+  return true;
+}
+
+/**
  * 끼어든 뒤에는 감정이 내려가지 않게 (음성 통화).
  * 쉬운 설명: 수강생이 고객 말 도중에 끼어들었다면, 끼어들며 사과·안내를 했어도 이번 턴에는 감정을 직전보다 내리지 않습니다.
  *   (판단 AI에게 '끼어들기' 표시와 '1단계 올리기' 규칙을 주지만 잘 안 따라서, 프로그램이 '내려가지 않음'만 확실히 지킴)
- *   "네", "음"처럼 짧은 맞장구(글자 4자 이하)는 끼어들기로 보지 않습니다.
+ *   "네", "아 그러시군요" 같은 맞장구(isBackchannel)는 끼어들기로 보지 않습니다.
  */
 export function holdEmotionAfterInterruption(emotion: number, prevEmotion: number, interruptingText: string | null | undefined): number {
-  if (!interruptingText) return emotion;
-  const core = interruptingText.replace(/[\s.,!?~…]/g, "");
-  if (core.length <= 4) return emotion;
+  if (!interruptingText || isBackchannel(interruptingText)) return emotion;
   return Math.max(emotion, prevEmotion);
 }
 

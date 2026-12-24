@@ -19,7 +19,7 @@ import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./fl
 //   2026-12-24.1: 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 고르고, AI 고객 피드백에 '그 점을 인정하라'를 넣음.
 //                 통화 중 피드백을 '최신 하나'로 정리(OpenAI 기본은 지시문 통째로 갱신, GPT-Live·Gemini는 갱신 머리말).
 //   2026-12-24.2: 경고·끊는 말·잘한 행동은 대답 직전 쪽지(buildTurnNote)로 분리. 말 끊김 쪽지에 '이번 한 번만'·되풀이 금지.
-export const PROMPT_VERSION = "2026-12-24.3";
+export const PROMPT_VERSION = "2026-12-24.4";
 
 export interface TranscriptLine {
   seq: number;
@@ -109,7 +109,7 @@ export function buildCustomerInstructions(c: ScenarioContent, mode: "text" | "vo
 - 같은 요구(다른 상담원 연결, 확인해 달라던 정보 등)가 받아들여지지 않은 채 아래 '참는 횟수'만큼 되풀이되면, 더 조르지 않고
   불만을 한 문장으로 남긴 채 받아들입니다. 예: "됐어요, 확인되면 전화 주세요." 같은 경고를 되풀이하지 않습니다.${
     mode === "voice"
-      ? `\n- 전화 통화입니다. 문장부호나 이모지를 말로 읽지 말고, 자연스러운 말투로 말합니다. 상담원이 말을 끊으면 일단 멈추고 듣습니다(끊긴 것에 대한 반응은 대화 중 안내를 따릅니다).\n\n${VOICE_ACTING_GUIDE}\n\n${VOICE_LENGTH_RULE}`
+      ? `\n- 전화 통화입니다. 문장부호나 이모지를 말로 읽지 말고, 자연스러운 말투로 말합니다. 상담원이 말을 끊으면 일단 멈추고 듣습니다(끊긴 것에 대한 반응은 대화 중 안내를 따릅니다).\n- 상담원의 "네", "아~", "그러시군요" 같은 맞장구는 잘 듣고 있다는 뜻이지 대답이 아닙니다. 맞장구 뒤에 했던 말을 처음부터 다시 하지 않고, 하던 말을 이어 가거나 상담원의 대답을 기다립니다.\n\n${VOICE_ACTING_GUIDE}\n\n${VOICE_LENGTH_RULE}`
       :"\n- 채팅 상담입니다. 휴대폰으로 채팅하듯 씁니다. 이모지, 줄표(—), 괄호 속 설명, '2026-11-23' 같은 날짜 숫자 표기, 빈 줄로 문단 나누기는 쓰지 않습니다. 한 메시지는 한 덩어리로 씁니다."
   }`;
 

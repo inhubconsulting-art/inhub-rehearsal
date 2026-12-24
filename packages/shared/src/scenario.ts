@@ -107,9 +107,10 @@ export const REPLY_TIMING_LABELS: Record<ReplyTiming, string> = {
 };
 
 /**
- * 쉬운 설명: 고객 말 도중 상담원 소리가 이 시간(밀리초)보다 짧으면 맞장구("네", "아~", "음")로 보고 고객 말을 끊지 않습니다
- *   (2026-12-24 사용자 요청). 이보다 길게 이어지면 진짜 끼어들기로 보고 고객 목소리를 멈춥니다.
- *   브라우저(useVoiceCall: 고객 목소리 멈춤)와 상시 서버(sideband: 대답 여부·끼어들기 기록)가 같은 값을 씁니다.
+ * 쉬운 설명: 고객 말 도중 상담원이 말을 시작했다고 OpenAI가 알아챈 뒤, 상담원 목소리(마이크 소리 크기)가 이 시간(밀리초)보다
+ *   더 이어지면 진짜 끼어들기로 보고 고객 목소리를 멈춥니다(브라우저 useVoiceCall). 그 전에 그치면 맞장구로 보고 고객은 계속 말합니다
+ *   (2026-12-24 사용자 요청). OpenAI가 알아채는 데 0.3초쯤 걸리므로 실제로는 1초 넘게 말해야 멈춥니다("아 그러시군요"는 안 멈춤).
+ *   대답할지는 글자를 보고 상시 서버가 정합니다(flow.ts isBackchannel).
  */
 export const BACKCHANNEL_MAX_MS = 700;
 
@@ -119,8 +120,8 @@ export function turnDetectionFor(wait: WaitForLearner | undefined) {
     type: "semantic_vad" as const,
     eagerness: WAIT_TO_EAGERNESS[wait ?? "patient"],
     // 쉬운 설명: 자동 대답·자동 멈춤을 모두 끄고, 우리가 직접 정합니다 (2026-12-24, 맞장구에 고객 말이 끊기지 않게).
-    //   - 대답: 상시 서버(worker)가 상담원 말이 끝나면 '대답하세요' 신호를 보냄(맞장구면 안 보냄, '판단 후 대답'이면 판단 뒤에).
-    //   - 멈춤: 브라우저가 상담원 소리가 BACKCHANNEL_MAX_MS 넘게 이어질 때만 고객 목소리를 멈춤.
+    //   - 대답: 상시 서버(worker)가 상담원 말이 끝나면 '대답하세요' 신호를 보냄(고객 말 도중의 맞장구면 안 보냄, '판단 후 대답'이면 판단 뒤에).
+    //   - 멈춤: 브라우저가 상담원 목소리가 BACKCHANNEL_MAX_MS 넘게 이어지거나, 글자가 맞장구가 아닐 때만 고객 목소리를 멈춤.
     create_response: false,
     interrupt_response: false,
   };
