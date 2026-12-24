@@ -90,9 +90,15 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
       let interrupt: "none" | "pending" | "learnerDone" = "none";
       // 쉬운 설명: 이번 연결에서 AI 고객에게 마지막으로 건넨(또는 건넬 필요 없던) 피드백 글. 같은 글을 되풀이해 보내지 않으려고 기억합니다.
       let lastFeedback: string | null = null;
+      // 쉬운 설명: (GPT-Live) 상시 서버가 옆에 붙어 기록·피드백을 맡으면 true. 이때 브라우저는 말 보내기·쪽지 전달을 하지 않습니다(두 번 저장 방지).
+      let serverRecords = false;
       const handlers: LiveHandlers = {
+        onServerRecording: (v) => {
+          serverRecords = v;
+          console.info(v ? "[GPT-Live] 상시 서버가 기록·피드백 담당 (사이드밴드)" : "[GPT-Live] 브라우저 방식으로 기록");
+        },
         onInterrupted: () => {
-          if (interrupt !== "none") return;
+          if (serverRecords || interrupt !== "none") return;
           interrupt = "pending";
           // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (짧은 맞장구면 무시하라고 안내에 있음)
           liveRef.current?.inject(INTERRUPTED_DIRECTIVE);
@@ -108,6 +114,7 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
         onLearnerLive: setLiveLearner,
         onCustomerLive: setLiveCustomer,
         onFinal: (role, content) => {
+          if (serverRecords) return;
           if (role === "learner" && interrupt === "pending") interrupt = "learnerDone";
           const afterInterruption = role === "customer" && interrupt === "learnerDone";
           if (afterInterruption) interrupt = "none";
