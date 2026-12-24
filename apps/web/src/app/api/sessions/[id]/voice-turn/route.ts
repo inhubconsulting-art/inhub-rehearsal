@@ -16,6 +16,7 @@
 import { z } from "zod";
 import {
   buildLiveFeedbackParts,
+  buildTurnNote,
   decideTurnOutcome,
   holdEmotionAfterInterruption,
   markInterruptions,
@@ -112,23 +113,25 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       maxTurns: content.maxTurns,
       handoffStatus: session.handoff?.status,
       rageStage: rageUsed,
+      customerText: body.data.content,
     });
     if (outcome.startWrapUp) {
       await adminClient().from("sessions").update({ resolved_at: new Date().toISOString() }).eq("id", session.id).then(() => {}, () => {});
     }
 
-    // 쉬운 설명: AI 고객 피드백(진행 안내) '지금 상황 전체' 한 벌. 마무리 단계·상담원의 좋은 응대·지금 감정·경고 규칙을 담습니다.
-    //   GPT-Live·Gemini 는 지시문을 바꿀 수 없어 덧붙이므로 맨 앞에 '갱신 머리말'을 붙입니다(처음 고객 설정은 그대로 지키라고 명시).
-    //   shouldSend: 감정이 바뀜·경고 단계·좋은 응대·마무리 시작 중 하나면 true. 브라우저는 이것과 '지난번 피드백과 글이 달라졌는지'로
-    //   보낼지 정합니다(좋은 응대 안내가 다음 턴에 빠지는 경우도 보내야 지난 '방금 사과했어요'가 남지 않음).
+    // 쉬운 설명: AI 고객 피드백 두 종류 (prompt.ts buildLiveFeedbackParts / buildTurnNote).
+    //   feedback = 계속 유지되는 상태(마무리 단계·지금 감정). GPT-Live·Gemini 는 지시문을 바꿀 수 없어 덧붙이므로
+    //     맨 앞에 '갱신 머리말'을 붙입니다(처음 고객 설정은 그대로 지키라고 명시).
+    //     shouldSend: 감정이 바뀜·경고 단계·마무리 시작 중 하나면 true. 브라우저는 이것과 '지난번과 글이 달라졌는지'로 보낼지 정합니다.
+    //   turnNote = 다음 대답 한 번에만 해당하는 쪽지(끊기 전 경고·끊는 말·상담원의 좋은 응대). 있으면 매번 보냅니다(가장 마지막에).
     const feedback = buildLiveFeedbackParts({
       emotion: state.emotion,
       rage: rageNext,
-      behaviors: state.behaviors,
       wrapUp: Boolean(session.resolved_at) || outcome.startWrapUp,
       liveHeader: true,
     });
-    const shouldSend = state.emotion !== prevEmotion || rageNext !== "none" || state.behaviors.length > 0 || outcome.startWrapUp;
+    const shouldSend = state.emotion !== prevEmotion || rageNext !== "none" || outcome.startWrapUp;
+    const turnNote = outcome.endReason ? "" : buildTurnNote({ rage: rageNext, behaviors: state.behaviors });
     if (outcome.handoffPending) {
       await adminClient()
         .from("sessions")
@@ -146,6 +149,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       // GPT-Live 는 안내 한 번에 길이 제한(약 500토큰)이 있어 조각으로 나눠 순서대로 보냅니다.
       feedback,
       shouldSend,
+      turnNote,
       // 쉬운 설명: 시험 확인용. 판단 AI가 잡은 잘한 행동과 근거를 브라우저 개발자 도구(Console)에 보여 줍니다.
       behaviors: state.behaviors,
       reason: state.reason,

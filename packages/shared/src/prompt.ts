@@ -4,7 +4,8 @@
  * 언제: 대화를 시작할 때(①), 고객이 말할 때마다(②), 대화가 끝난 뒤(③), 강사가 요약을 요청할 때(④).
  *     ①에는 매 턴 '지금 감정' 지침(buildEmotionDirective)이 덧붙어, 감정 점수에 따라 고객의 말투와 행동이 달라집니다.
  *     음성 상담에는 감정 단계별 '목소리 연기' 지침(VOICE_ACTING)도 붙고, 모든 상담에 '전문 용어 대신 보통 사람 말' 규칙이 있습니다.
- *     음성 통화 중 피드백은 buildLiveFeedbackParts 가 '지금 상황 전체' 한 벌(마무리·상담원의 좋은 응대·감정·경고 규칙)로 만듭니다.
+ *     음성 통화 중 피드백은 두 가지: 계속 유지되는 상태(buildLiveFeedbackParts: 마무리·감정)와
+ *     대답 직전 쪽지(buildTurnNote: 끊기 전 경고·끊는 말·상담원의 좋은 응대).
  * 리뷰 포인트: 가장 중요한 리뷰 대상입니다. 지시문 문장을 읽고 '이렇게 행동하는 고객/코치가 맞는가'를 판단하세요. 문장만 고쳐도 AI
  *         행동이 바뀝니다. 고칠 때는 맨 위 PROMPT_VERSION 날짜도 올려 주세요.
  * =====================
@@ -203,7 +204,8 @@ export const INTERRUPTED_DIRECTIVE = `# 방금 상황: 상담원이 당신 말�
 당신이 말하는 도중에 상담원이 끼어들었습니다. 다음 답변 첫마디에서 말이 끊긴 것에 대한 불쾌함을 짧게 드러냅니다.
 예) "제 말 아직 안 끝났는데요." / "잠깐만요, 제 얘기 좀 끝까지 들어 보세요." (상황에 맞게 바꿔 말합니다)
 그 뒤 하려던 말을 짧게 이어 갑니다. 이미 화가 나 있으면 더 날카롭게 말합니다.
-단, 상담원이 "네", "음"처럼 짧게 맞장구만 쳤다면 신경 쓰지 않고 하던 이야기를 이어 갑니다.`;
+단, 상담원이 "네", "음"처럼 짧게 맞장구만 쳤다면 신경 쓰지 않고 하던 이야기를 이어 갑니다.
+'이번 답변 규칙'(끊기 전 경고, 끊는 말)을 받은 상태라면 그 규칙을 먼저 따릅니다. 이때 끊긴 것에 대한 반응은 생략하거나 반 문장으로 줄입니다.`;
 
 /** 감정 판단용 대화 글: 끼어든 상담원 말 앞에 INTERRUPT_MARK 를 붙임 (DB 원문은 그대로) */
 export function markInterruptions<T extends { seq: number; role: string; content: string }>(lines: T[], interruptedSeqs: Iterable<number>): T[] {
@@ -242,7 +244,8 @@ const RAGE_WARN = `# 이번 답변 규칙 (꼭 지킬 것): 끊기 전 경고
 const RAGE_FINAL = `# 이번 답변 규칙 (꼭 지킬 것): 경고 뒤 마지막 기회
 당신은 이미 "한 번만 더 그러면 끊겠다"고 경고했습니다.
 - 상담원의 이번 말이 진심 어린 사과와 구체적인 해결책이 아니라면: 이번 답변에서 실망과 화를 담아 짧게 대화를 끝냅니다.
-  예) "정말 무책임하시네요. 끊겠습니다." (상황에 맞게 바꿔 말합니다. 질문이나 요구로 끝내지 않습니다)
+  답변의 마지막 문장은 반드시 전화를 끊는다는 말("끊겠습니다", "그만 끊을게요")입니다. 질문·요구·재촉으로 끝내지 않습니다.
+  예) "정말 무책임하시네요. 끊겠습니다." (상황에 맞게 바꿔 말합니다)
 - 진심 어린 사과와 구체적인 해결책이 함께 있었다면: 끊지 말고, 화가 조금 누그러진 채 대화를 이어 갑니다.`;
 const NO_QUIT = `# 이번 답변 규칙 (꼭 지킬 것)
 아무리 화가 나도 이번 답변에서는 대화를 끝내지 않습니다. "끊겠습니다", "됐어요, 그만할게요"처럼 끊는 말은 하지 않고,
@@ -266,13 +269,30 @@ function behaviorSection(behaviors: readonly BehaviorTag[] | undefined): string 
 
 export function buildEmotionDirective(
   level: number,
-  opts?: { rage?: RageStage; tooEarlyToLeave?: boolean; voice?: boolean; behaviors?: readonly BehaviorTag[] },
+  opts?: {
+    rage?: RageStage;
+    tooEarlyToLeave?: boolean;
+    voice?: boolean;
+    behaviors?: readonly BehaviorTag[];
+    /** 음성 통화: 경고·끊는 말 규칙은 대답 직전 쪽지(buildTurnNote)로 따로 보내므로 여기서는 빼기 */
+    turnRuleSeparate?: boolean;
+  },
 ): string {
   const lv = clampEmotion(level);
   // 쉬운 설명: 화가 났어도 경고 전에는 스스로 끊지 않게 합니다(NO_QUIT). 끊는 때는 경고 단계 안내(RAGE_WARN → RAGE_FINAL)를 따릅니다.
   //   (대화 초반(tooEarlyToLeave)이어도 같은 NO_QUIT 규칙이라 따로 나누지 않음)
   //   상담원의 잘한 행동(behaviors)은 규칙 바로 앞에 붙입니다. 규칙은 AI가 가장 잘 따르도록 늘 맨 끝에 둡니다.
-  const rule = opts?.rage === "warn" ? RAGE_WARN : opts?.rage === "final" ? RAGE_FINAL : lv >= ANGRY_EMOTION ? NO_QUIT : "";
+  const raging = opts?.rage === "warn" || opts?.rage === "final";
+  const rule =
+    raging && opts?.turnRuleSeparate
+      ? ""
+      : opts?.rage === "warn"
+        ? RAGE_WARN
+        : opts?.rage === "final"
+          ? RAGE_FINAL
+          : lv >= ANGRY_EMOTION
+            ? NO_QUIT
+            : "";
   return `# 지금 당신의 감정: ${EMOTION_LABELS[lv]} (0~4 중 ${lv})
 - 가장 먼저: 상담원의 이번 말에 반말(존댓말 사이에 섞인 반말 포함)이나 무례가 있으면, 무엇보다 먼저 그 말투부터 짚습니다.
 이 감정에 맞게 말하고 행동하세요. 앞의 성격·말투 설정보다 이 단계의 모습이 우선입니다.
@@ -286,28 +306,42 @@ ${EMOTION_BEHAVIOR[lv]}${opts?.voice ? `\n- 목소리: ${VOICE_ACTING[lv]}` : ""
 }
 
 /**
- * 쉬운 설명: 음성 통화 중 AI 고객에게 주는 피드백(진행 안내)을 '지금 상황 전체' 한 벌로 만듭니다 (2026-12-24).
- *   예전에는 감정이 바뀔 때마다 쪽지를 하나씩 쌓아서, 지난 쪽지(예: '끊겠다고 경고하세요')가 계속 남았습니다.
- *   이제는 마무리 단계·좋은 응대·지금 감정·경고 규칙을 매번 한 벌로 만들어 '최신 피드백 하나'만 따르게 합니다.
- *   - OpenAI 기본 음성(worker): 처음 지시문 + 이 피드백으로 지시문을 통째로 새로 씁니다(liveHeader 없음).
- *   - GPT-Live·Gemini: 지시문을 바꿀 수 없어 덧붙이므로, 맨 앞에 '갱신 머리말'(LIVE_FEEDBACK_HEADER)을 붙입니다.
- *   GPT-Live 는 한 번에 보낼 수 있는 길이(약 500토큰)가 있어 두 조각으로 나눠 돌려줍니다(순서대로 보내면 됨).
+ * 쉬운 설명: 음성 통화 중 AI 고객에게 주는 피드백(진행 안내)을 두 종류로 나눠 만듭니다 (2026-12-24).
+ *   ① 계속 유지되는 상태(buildLiveFeedbackParts): 마무리 단계·지금 감정 단계. '최신 하나'만 남게 합니다.
+ *      - OpenAI 기본 음성(worker): 처음 지시문 + 이 부분으로 지시문을 통째로 새로 씁니다(liveHeader 없음).
+ *      - GPT-Live·Gemini: 지시문을 바꿀 수 없어 덧붙이므로, 맨 앞에 '갱신 머리말'(LIVE_FEEDBACK_HEADER)을 붙입니다.
+ *      GPT-Live 는 한 번에 보낼 수 있는 길이(약 500토큰)가 있어 조각으로 나눠 돌려줍니다(순서대로 보내면 됨).
+ *   ② 이번 대답에만 해당하는 것(buildTurnNote): 끊기 전 경고·끊는 말 규칙, 방금 상담원의 좋은 응대.
+ *      대답 바로 직전에 짧은 쪽지로 보냅니다. 처음 음성 시험(12/24)에서 지시문 맨 위에 둔 경고 규칙을 AI 고객이 놓치고,
+ *      대화 바로 앞에 들어간 '말 끊김' 쪽지만 따라 하다가 끊는 말 없이 통화가 끝났기 때문입니다(AI는 가까운 지시를 더 잘 따름).
  */
 export const LIVE_FEEDBACK_HEADER = `# 진행 안내 (갱신)
-지금까지 통화 중에 받은 '진행 안내'(감정 단계·경고·마무리·좋은 응대)는 이 안내와 바로 뒤에 이어지는 안내로 바뀝니다.
+지금까지 통화 중에 받은 '진행 안내'(감정 단계·마무리)는 이 안내와 바로 뒤에 이어지는 안내로 바뀝니다.
 처음에 받은 고객 설정(이름·상황·성격·말투·알고 있는 사실·속마음)과 지금까지 나눈 대화 내용은 그대로 지킵니다.`;
 
 export function buildLiveFeedbackParts(opts: {
   emotion: number;
+  /** 경고 단계. warn·final 이면 규칙은 buildTurnNote 로 가고, 여기서는 '스스로 끊지 말라'(NO_QUIT)만 빠집니다 */
   rage?: RageStage;
-  behaviors?: readonly BehaviorTag[];
   wrapUp?: boolean;
   /** GPT-Live·Gemini 처럼 덧붙이는 방식이면 true (갱신 머리말을 붙임) */
   liveHeader?: boolean;
 }): string[] {
   const first = [opts.liveHeader ? LIVE_FEEDBACK_HEADER : "", opts.wrapUp ? WRAP_UP_DIRECTIVE : ""].filter(Boolean).join("\n\n");
-  const emotion = buildEmotionDirective(opts.emotion, { voice: true, rage: opts.rage, behaviors: opts.behaviors });
+  const emotion = buildEmotionDirective(opts.emotion, { voice: true, rage: opts.rage, turnRuleSeparate: true });
   return first ? [first, emotion] : [emotion];
+}
+
+/** 쉬운 설명: 대답 직전 쪽지 머리말. 지난 쪽지와 헷갈리지 않게 '이번 한 번만'이라고 밝힙니다. */
+const TURN_NOTE_HEADER = `# 이번 답변 안내 (바로 다음 답변 한 번에만 적용 · 가장 우선)
+전에 받은 '이번 답변 안내'는 이미 지난 것입니다. 이 안내가 말이 끊긴 것에 대한 반응보다 우선합니다.`;
+
+export function buildTurnNote(opts: { rage?: RageStage; behaviors?: readonly BehaviorTag[] }): string {
+  const rule = opts.rage === "warn" ? RAGE_WARN : opts.rage === "final" ? RAGE_FINAL : "";
+  const behaviors = behaviorSection(opts.behaviors).trim();
+  if (!rule && !behaviors) return "";
+  const length = "- 전화 통화입니다. 1~2문장, 5초 안팎으로 짧게 말합니다.";
+  return [TURN_NOTE_HEADER, behaviors, rule, length].filter(Boolean).join("\n\n");
 }
 
 /** 쉬운 설명: 다시 연결된 통화에서 지금까지의 대화를 AI 고객에게 알려 주는 부분 (대화가 없으면 빈 글) */

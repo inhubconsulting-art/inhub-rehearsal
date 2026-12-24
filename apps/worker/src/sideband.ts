@@ -11,8 +11,11 @@
  *     '매우 화남'이 이어지면 다음 고객 말에 '경고 한 번 → 끊는 말' 안내를 보내고, 끊는 말 뒤에도 그대로면 종료합니다(flow.ts).
  *     수강생이 고객 목소리가 나오는 도중에 말을 시작하면 '끼어들기'로 보고, AI 고객에게 바로 알리고(불쾌함 반응)
  *     감정 판단 때 그 말 앞에 '[상담원이 고객 말을 끊고 말함]' 표시를 붙입니다(DB 원문은 그대로).
- *     (2026-12-24) AI 고객 피드백을 쌓지 않고, '처음 지시문 + 최신 피드백 하나'로 통화 지시문을 통째로 새로 씁니다(session.update).
- *     대화 내용은 그대로 남습니다. 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내도 넣습니다.
+ *     (2026-12-24) AI 고객 피드백을 두 종류로 나눠 보냅니다.
+ *       ① 계속 유지되는 상태(감정 단계·마무리): 쌓지 않고 '처음 지시문 + 최신 상태'로 통화 지시문을 통째로 새로 씀(session.update).
+ *       ② 이번 대답에만 해당하는 것(끊기 전 경고·끊는 말·상담원의 잘한 행동): 대답 직전에 짧은 쪽지로 보냄(가까운 지시를 더 잘 따름).
+ *     대화 내용은 그대로 남습니다. 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내가 ②에 들어갑니다.
+ *     '끊는 말' 안내를 보낸 뒤에는 고객이 실제로 끊는 말을 했을 때만 통화를 끝냅니다(flow.ts).
  *     시나리오가 '판단 후 대답'(voice.replyTiming=afterJudge, 시험 기능)이면 상담원 말이 끝나자마자 먼저 판단하고,
  *     피드백을 고친 뒤 AI 고객에게 대답하라고 신호(response.create)를 보냅니다. 판단이 3초 넘게 걸리면 기다리지 않고 대답시킵니다.
  * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 마지막 말이 다 들릴 만큼 기다렸다 끊기,
@@ -24,6 +27,7 @@ import {
   BEHAVIOR_LABELS,
   buildCustomerInstructions,
   buildLiveFeedbackParts,
+  buildTurnNote,
   buildReconnectBlock,
   decideTurnOutcome,
   EVENT_TYPES,
@@ -323,14 +327,17 @@ class SidebandSession {
         maxTurns: this.content.maxTurns,
         handoffStatus: this.handoffStatus,
         rageStage: rageUsed,
+        customerText: text,
       });
       if (outcome.startWrapUp) {
         this.resolvedAt = new Date().toISOString();
         await db.from("sessions").update({ resolved_at: this.resolvedAt }).eq("id", this.session.id).then(() => {}, () => {});
       }
-      // 쉬운 설명: AI 고객 피드백을 '지금 상황 전체' 한 벌로 다시 만들어, 달라졌으면 통화 지시문을 통째로 새로 씁니다.
-      //   (바로 대답: 감정·경고·잘한 행동·마무리 모두 반영 / 판단 후 대답: 잘한 행동은 이미 지난 일이라 빼고, 마무리 시작만 반영)
-      this.applyFeedback(this.emotion, this.rageSent, pre ? [] : state.behaviors);
+      // 쉬운 설명: ① 계속 유지되는 상태(감정·마무리)가 달라졌으면 통화 지시문을 통째로 새로 씁니다.
+      //   ② 바로 대답 방식이면 다음 대답에 쓸 쪽지(경고·끊는 말·잘한 행동)를 지금 보냅니다.
+      //   (판단 후 대답 방식은 다음 상담원 말을 듣고 판단한 뒤, 대답 직전에 보냄)
+      this.applyFeedback(this.emotion, this.rageSent);
+      if (!pre && !outcome.endReason) this.sendTurnNote(this.rageSent, state.behaviors);
       if (outcome.handoffPending) {
         this.handoffStatus = "pending";
         await db
@@ -362,8 +369,8 @@ class SidebandSession {
    *   지난번과 달라졌으면 통화 지시문을 '처음 지시문 + 이 피드백'으로 통째로 새로 씁니다(session.update).
    *   대화 기록은 그대로 남고, 지난 피드백(예: '끊겠다고 경고하세요')은 남지 않습니다.
    */
-  private applyFeedback(emotion: number, rage: RageStage, behaviors: readonly BehaviorTag[]): boolean {
-    const text = buildLiveFeedbackParts({ emotion, rage, behaviors, wrapUp: Boolean(this.resolvedAt) }).join("\n\n");
+  private applyFeedback(emotion: number, rage: RageStage): boolean {
+    const text = buildLiveFeedbackParts({ emotion, rage, wrapUp: Boolean(this.resolvedAt) }).join("\n\n");
     if (text === this.lastFeedback) return false;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -377,7 +384,13 @@ class SidebandSession {
     return true;
   }
 
-  /** 통화 중인 AI 고객에게 '그 순간'의 안내(시스템 메시지)를 보냄. 지금은 말 끊김 안내에만 씀. 고객 말로 읽히지 않고 다음 답변에만 반영됨 */
+  /** 쉬운 설명: 다음 대답 한 번에만 해당하는 쪽지(끊기 전 경고·끊는 말·상담원의 잘한 행동). 보낼 것이 없으면 아무것도 안 함 */
+  private sendTurnNote(rage: RageStage, behaviors: readonly BehaviorTag[]) {
+    const note = buildTurnNote({ rage, behaviors });
+    if (note) this.sendSystem(note);
+  }
+
+  /** 통화 중인 AI 고객에게 '그 순간'의 안내(시스템 메시지)를 보냄 (말 끊김 안내, 대답 직전 쪽지). 고객 말로 읽히지 않고 다음 답변에만 반영됨 */
   private sendSystem(text: string) {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -416,7 +429,8 @@ class SidebandSession {
     if (result && result !== "timeout") {
       this.preJudged = { emotion: result.emotion };
       this.rageSent = result.rage;
-      this.applyFeedback(result.emotion, result.rage, result.behaviors);
+      this.applyFeedback(result.emotion, result.rage);
+      this.sendTurnNote(result.rage, result.behaviors);
       log(this.session.id, "judge(before reply)", this.judgeSummary(result.emotion, result.behaviors, result.reason, t0));
     } else {
       log(this.session.id, "judge(before reply) skipped", result === "timeout" ? `${PRE_JUDGE_TIMEOUT_MS}ms 넘음` : "실패");
