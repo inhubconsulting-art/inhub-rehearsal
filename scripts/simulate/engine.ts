@@ -346,6 +346,7 @@ export async function runSession(args: {
         maxTurns: content.maxTurns,
         handoffStatus: rec.handoff?.status,
         rageStage: rage,
+        customerText: reply,
       });
       t.outcome = outcome;
       // 서비스는 판단이 끝난 시각(now)을 resolved_at 으로 기록 → 판단 응답 시간만큼 뒤

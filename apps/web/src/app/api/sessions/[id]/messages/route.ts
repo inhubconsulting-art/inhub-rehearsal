@@ -152,6 +152,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             maxTurns: content.maxTurns,
             handoffStatus: session.handoff?.status,
             rageStage: rage,
+            customerText: reply,
           });
           // DB 칸이 아직 없으면(SQL 실행 전) 기록만 건너뛰고 대화는 계속합니다.
           if (outcome.startWrapUp) {

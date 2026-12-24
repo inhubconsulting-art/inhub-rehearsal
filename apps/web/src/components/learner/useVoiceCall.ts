@@ -105,6 +105,7 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
               const j = (await res.json().catch(() => ({}))) as {
                 feedback?: string[];
                 shouldSend?: boolean;
+                turnNote?: string;
                 behaviors?: string[];
                 emotion?: number;
                 reason?: string;
@@ -120,6 +121,9 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
               const changed = lastFeedback === null ? Boolean(j.shouldSend) : key !== lastFeedback;
               lastFeedback = key;
               if (changed) for (const d of j.feedback) liveRef.current?.inject(d);
+              // 쉬운 설명: 다음 대답 한 번에만 해당하는 쪽지(끊기 전 경고·끊는 말·상담원의 좋은 응대)는 있으면 매번, 맨 마지막에 보냅니다.
+              //   AI 고객은 가까이 있는 안내를 더 잘 따르므로 대답 바로 앞에 놓이게 합니다.
+              if (j.turnNote) liveRef.current?.inject(j.turnNote);
             } catch (e) {
               console.warn("voice-turn error", e);
             }
