@@ -18,7 +18,8 @@ import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./fl
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
 //   2026-12-24.1: 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 고르고, AI 고객 피드백에 '그 점을 인정하라'를 넣음.
 //                 통화 중 피드백을 '최신 하나'로 정리(OpenAI 기본은 지시문 통째로 갱신, GPT-Live·Gemini는 갱신 머리말).
-export const PROMPT_VERSION = "2026-12-24.1";
+//   2026-12-24.2: 경고·끊는 말·잘한 행동은 대답 직전 쪽지(buildTurnNote)로 분리. 말 끊김 쪽지에 '이번 한 번만'·되풀이 금지.
+export const PROMPT_VERSION = "2026-12-24.2";
 
 export interface TranscriptLine {
   seq: number;
@@ -200,8 +201,9 @@ const VOICE_ACTING: Record<number, string> = {
 // 쉬운 설명: 음성 통화에서 상담원이 고객 말 도중에 끼어든 경우 (12/23 음성 시험: 끊어도 화가 내려가던 문제).
 //   감정 판단 AI가 볼 대화 글에서 그 상담원 말 앞에 붙이는 표시(DB 원문은 바꾸지 않음)와, AI 고객에게 바로 보내는 안내입니다.
 export const INTERRUPT_MARK = "[상담원이 고객 말을 끊고 말함]";
-export const INTERRUPTED_DIRECTIVE = `# 방금 상황: 상담원이 당신 말을 끊었습니다
+export const INTERRUPTED_DIRECTIVE = `# 방금 상황: 상담원이 당신 말을 끊었습니다 (바로 다음 답변 한 번에만 적용)
 당신이 말하는 도중에 상담원이 끼어들었습니다. 다음 답변 첫마디에서 말이 끊긴 것에 대한 불쾌함을 짧게 드러냅니다.
+이 대화에서 이미 두 번 이상 말이 끊긴 것을 짚었다면, 또 따지지 말고 하던 말을 짧게 이어 갑니다(같은 불평을 되풀이하지 않음).
 예) "제 말 아직 안 끝났는데요." / "잠깐만요, 제 얘기 좀 끝까지 들어 보세요." (상황에 맞게 바꿔 말합니다)
 그 뒤 하려던 말을 짧게 이어 갑니다. 이미 화가 나 있으면 더 날카롭게 말합니다.
 단, 상담원이 "네", "음"처럼 짧게 맞장구만 쳤다면 신경 쓰지 않고 하던 이야기를 이어 갑니다.

@@ -16,6 +16,8 @@
  *       ② 이번 대답에만 해당하는 것(끊기 전 경고·끊는 말·상담원의 잘한 행동): 대답 직전에 짧은 쪽지로 보냄(가까운 지시를 더 잘 따름).
  *     대화 내용은 그대로 남습니다. 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 잡으면 그 점을 인정하라는 안내가 ②에 들어갑니다.
  *     '끊는 말' 안내를 보낸 뒤에는 고객이 실제로 끊는 말을 했을 때만 통화를 끝냅니다(flow.ts).
+ *     말 끊김 쪽지는 '그 한 번'만 쓰고 다음 고객 대답이 끝나면 대화 기록에서 지웁니다(쌓이면 매번 따지던 문제).
+ *     1초 미만·4자 이하로 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않고, 재생 중인지는 OpenAI 실제 재생 신호로 판단합니다.
  *     시나리오가 '판단 후 대답'(voice.replyTiming=afterJudge, 시험 기능)이면 상담원 말이 끝나자마자 먼저 판단하고,
  *     피드백을 고친 뒤 AI 고객에게 대답하라고 신호(response.create)를 보냅니다. 판단이 3초 넘게 걸리면 기다리지 않고 대답시킵니다.
  * 리뷰 포인트: 음성 대화의 규칙(제한 시간 + 15초 여유, 고객이 끝낼 때 마지막 말이 다 들릴 만큼 기다렸다 끊기,
@@ -56,6 +58,8 @@ import { env } from "./env";
 
 /** 판단 후 대답: 판단을 기다리는 최대 시간. 넘으면 판단 없이 대답시킵니다(고객이 멍하니 멈춰 있지 않게) */
 const PRE_JUDGE_TIMEOUT_MS = 3000;
+/** 이보다 짧게 겹친 소리(맞장구·잡음)는 끼어들기로 보지 않음 */
+const MIN_INTERRUPT_MS = 1000;
 
 /**
  * 음성 통화 사이드밴드.
@@ -84,6 +88,14 @@ class SidebandSession {
   private rageSent: RageStage = "none";
   /** 고객 목소리가 대략 이 시각까지 재생됨 (끼어들기 판단용: 말 시작 시각 + 글자 수 × 0.18초) */
   private customerPlayUntil = 0;
+  /** 고객 목소리가 실제로 나오는 중인지 (OpenAI output_audio_buffer.started/stopped 신호). 신호를 한 번도 못 받았으면 위 추정을 씀 */
+  private audioPlaying = false;
+  private sawAudioSignal = false;
+  /** 지금 대화 기록에 들어가 있는 말 끊김 쪽지 번호 (다음 고객 대답이 끝나면 지움 → 쌓이지 않음) */
+  private interruptNoteId: string | null = null;
+  /** 말 끊김 쪽지를 보고 만들어진 고객 대답 번호 (그 대답이 끝나면 쪽지를 지움) */
+  private interruptNoteResponseId: string | null = null;
+  private interruptNoteSeq = 0;
   /** 고객 말 도중에 시작된 수강생 말 (OpenAI item_id) */
   private interruptItems = new Set<string>();
   /** 끼어든 수강생 말의 DB 순번 (감정 판단 글에 표시) */
@@ -185,25 +197,47 @@ class SidebandSession {
       // 쉬운 설명: 수강생이 말을 시작하고 끝낸 시각만 기록합니다 (말한 시간·끼어들기 분석용).
       case "input_audio_buffer.speech_started": {
         // 쉬운 설명: AI 고객이 답을 만드는 중이거나 목소리가 아직 나오는 중에 수강생이 말을 시작하면 '끼어들기'입니다.
-        const interrupting = this.aiResponding || Date.now() < this.customerPlayUntil;
+        //   목소리가 나오는 중인지는 OpenAI의 실제 재생 신호로 보고, 신호가 없을 때만 글자 수로 추정합니다(12/24: 추정이 길어 오판이 많았음).
+        const playing = this.sawAudioSignal ? this.audioPlaying : Date.now() < this.customerPlayUntil;
+        const interrupting = this.aiResponding || playing;
         if (typeof ev.audio_start_ms === "number") this.openSegment = { start_ms: ev.audio_start_ms, during_ai: interrupting };
         if (interrupting) {
           if (ev.item_id) this.interruptItems.add(ev.item_id);
           this.customerPlayUntil = 0;
           // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (짧은 맞장구면 무시하라고 안내에 있음)
-          this.sendSystem(INTERRUPTED_DIRECTIVE);
+          this.sendInterruptNote();
         }
         break;
       }
-      case "input_audio_buffer.speech_stopped":
-        if (this.openSegment && typeof ev.audio_end_ms === "number") {
-          this.segments.push({ ...this.openSegment, end_ms: ev.audio_end_ms });
+      case "input_audio_buffer.speech_stopped": {
+        const seg = this.openSegment;
+        if (seg && typeof ev.audio_end_ms === "number") {
+          this.segments.push({ ...seg, end_ms: ev.audio_end_ms });
+          // 쉬운 설명: 1초도 안 되는 소리(맞장구·잡음)였으면 끼어들기로 보지 않고 쪽지도 바로 지웁니다.
+          if (seg.during_ai && ev.audio_end_ms - seg.start_ms < MIN_INTERRUPT_MS) {
+            if (ev.item_id) this.interruptItems.delete(ev.item_id);
+            this.deleteInterruptNote();
+          }
         }
         this.openSegment = null;
         break;
+      }
       case "response.created":
         this.aiResponding = true;
         this.responseStartedAt = Date.now();
+        // 말 끊김 쪽지를 보고 만드는 대답이면 번호를 기억 → 이 대답이 끝나면 쪽지를 지움
+        if (this.interruptNoteId && !this.interruptNoteResponseId) this.interruptNoteResponseId = ev.response?.id ?? null;
+        break;
+
+      // 쉬운 설명: 고객 목소리가 실제로 재생되기 시작/끝난 신호 (끼어들기 판단용)
+      case "output_audio_buffer.started":
+        this.sawAudioSignal = true;
+        this.audioPlaying = true;
+        break;
+      case "output_audio_buffer.stopped":
+      case "output_audio_buffer.cleared":
+        this.sawAudioSignal = true;
+        this.audioPlaying = false;
         break;
 
       case "input_audio_buffer.committed":
@@ -217,7 +251,12 @@ class SidebandSession {
         if (text) {
           this.learnerTurns += 1;
           if (this.resolvedAt) this.learnerTurnsSinceWrapUp += 1;
-          const interrupted = !!ev.item_id && this.interruptItems.delete(ev.item_id);
+          let interrupted = !!ev.item_id && this.interruptItems.delete(ev.item_id);
+          // 쉬운 설명: 끼어든 말이 "네", "음"처럼 4자 이하면 끼어들기로 보지 않고 쪽지도 지웁니다.
+          if (interrupted && text.replace(/[\s.,!?~…]/g, "").length <= 4) {
+            interrupted = false;
+            this.deleteInterruptNote();
+          }
           void this.enqueue(async () => {
             const row = await appendMessage(this.session.id, "learner", text);
             if (interrupted) this.interruptedSeqs.add(row.seq);
@@ -253,8 +292,9 @@ class SidebandSession {
       case "response.output_audio_transcript.done":
       case "response.audio_transcript.done": {
         const text = String(ev.transcript ?? "").trim();
-        // 쉬운 설명: 목소리는 글자가 다 만들어진 뒤에도 재생이 이어지므로, 대략 언제까지 들리는지 기억해 둡니다(끼어들기 판단용).
-        this.customerPlayUntil = this.responseStartedAt + text.length * 180;
+        // 쉬운 설명: 목소리는 글자가 다 만들어진 뒤에도 재생이 이어지므로, 대략 언제까지 들리는지 기억해 둡니다
+        //   (끼어들기 판단용. 실제 재생 신호가 오면 그걸 우선 씀. 12/24: 글자당 0.18초 → 0.15초로 줄임)
+        this.customerPlayUntil = this.responseStartedAt + text.length * 150;
         if (text) void this.onCustomerUtterance(text);
         break;
       }
@@ -262,6 +302,8 @@ class SidebandSession {
       // 쉬운 설명: AI가 한 번 말할 때마다 사용량(비용 계산용)을 누적합니다.
       case "response.done": {
         this.aiResponding = false;
+        // 쉬운 설명: 말 끊김 쪽지를 반영한 대답이 끝났으면 쪽지를 지웁니다(대화 기록에 쌓여 매번 따지는 문제 방지).
+        if (this.interruptNoteResponseId && ev.response?.id === this.interruptNoteResponseId) this.deleteInterruptNote();
         const u = ev.response?.usage;
         if (u) {
           void addUsage(this.session.id, {
@@ -391,15 +433,33 @@ class SidebandSession {
   }
 
   /** 통화 중인 AI 고객에게 '그 순간'의 안내(시스템 메시지)를 보냄 (말 끊김 안내, 대답 직전 쪽지). 고객 말로 읽히지 않고 다음 답변에만 반영됨 */
-  private sendSystem(text: string) {
+  private sendSystem(text: string, id?: string): boolean {
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     ws.send(
       JSON.stringify({
         type: "conversation.item.create",
-        item: { type: "message", role: "system", content: [{ type: "input_text", text }] },
+        item: { ...(id ? { id } : {}), type: "message", role: "system", content: [{ type: "input_text", text }] },
       }),
     );
+    return true;
+  }
+
+  /** 쉬운 설명: 말 끊김 쪽지 보내기. 번호를 붙여 보내서 나중에 지울 수 있게 합니다(남아 있던 쪽지는 먼저 지움). */
+  private sendInterruptNote() {
+    this.deleteInterruptNote();
+    const id = `intr_${this.callId.slice(-8)}_${++this.interruptNoteSeq}`.slice(0, 32);
+    if (this.sendSystem(INTERRUPTED_DIRECTIVE, id)) this.interruptNoteId = id;
+  }
+
+  /** 쉬운 설명: 말 끊김 쪽지를 대화 기록에서 지우기 (그 한 번만 쓰고 쌓이지 않게) */
+  private deleteInterruptNote() {
+    const id = this.interruptNoteId;
+    this.interruptNoteId = null;
+    this.interruptNoteResponseId = null;
+    const ws = this.ws;
+    if (!id || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: "conversation.item.delete", item_id: id }));
   }
 
   /** 판단 후 대답: AI 고객에게 '이제 대답하세요' 신호 */
