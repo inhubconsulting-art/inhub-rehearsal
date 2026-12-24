@@ -109,10 +109,11 @@ export const REPLY_TIMING_LABELS: Record<ReplyTiming, string> = {
 /**
  * 쉬운 설명: 고객 말 도중 상담원이 말을 시작했다고 OpenAI가 알아챈 뒤, 상담원 목소리(마이크 소리 크기)가 이 시간(밀리초)보다
  *   더 이어지면 진짜 끼어들기로 보고 고객 목소리를 멈춥니다(브라우저 useVoiceCall). 그 전에 그치면 맞장구로 보고 고객은 계속 말합니다
- *   (2026-12-24 사용자 요청). OpenAI가 알아채는 데 0.3초쯤 걸리므로 실제로는 1초 넘게 말해야 멈춥니다("아 그러시군요"는 안 멈춤).
+ *   (2026-12-24 사용자 요청). OpenAI가 알아채는 데 0.3초쯤 걸리므로 실제로는 1.5초쯤 넘게 말해야 멈춥니다
+ *   ("아 그러시군요", 길게 늘인 "아 네네~"는 안 멈춤. 12/24 시험에서 0.7초로는 "아 네네~"에 고객이 멈춰서 1.2초로 늘림).
  *   대답할지는 글자를 보고 상시 서버가 정합니다(flow.ts isBackchannel).
  */
-export const BACKCHANNEL_MAX_MS = 700;
+export const BACKCHANNEL_MAX_MS = 1200;
 
 /** OpenAI 음성 통화의 turn_detection 설정값 */
 export function turnDetectionFor(wait: WaitForLearner | undefined) {
