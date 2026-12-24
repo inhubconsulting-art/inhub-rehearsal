@@ -101,6 +101,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       audio: {
         input: {
           transcription: { model: serverEnv.transcribeModel, language: "ko" },
+          // 쉬운 설명: 가까운 마이크(노트북·헤드셋)용 잡음 제거. 잡음이 말로 잡혀 '끼어들기'로 오판되던 문제를 줄입니다(12/24).
+          noise_reduction: { type: "near_field" },
           // 쉬운 설명: 자동 '말 끝 감지'를 켭니다(실시간 대화). 수강생이 말을 멈추면 고객이 알아서 답하고,
           //   고객이 말하는 도중에 수강생이 말하면 고객이 말을 멈춥니다. 얼마나 기다렸다가 답할지는
           //   시나리오의 '수강생이 머뭇거릴 때' 설정(voice.waitForLearner)을 따릅니다.
