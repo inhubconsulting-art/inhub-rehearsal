@@ -105,21 +105,19 @@ export function checkBehaviors(state: CustomerState, lines: { role: string; cont
 
 const HANGUP_WORDS = /끊(겠습니다|겠어요|겠네요|을게요|습니다|어요)/;
 // 쉬운 설명: "한 번만 더 이러시면 끊을 거예요"처럼 조건(~면)이 붙은 말은 '경고'입니다(실제로 끊는 말이 아님).
-const CONDITIONAL_WARNING = /(면|시면)\s*(저\s*)?(그냥\s*)?(전화\s*)?(바로\s*)?끊/;
-function saidHangup(state: CustomerState, customerText: string | undefined): boolean {
-  return state.endConversation || HANGUP_WORDS.test(customerText ?? "");
-}
-// 쉬운 설명: 마무리 단계에서 고객이 '해결됐다·감사' 같은 마무리 말을 했는지 (12/24 시뮬: 판단 AI가 화난 고객의
-//   "해결은 됐네요. 다음엔 이런 일 없게 해 주세요"를 추가 요청으로 봐서 안 끝났고, 고객이 "…"만 남긴 일이 있었음).
-//   마무리 신호를 준 뒤(resolvedAt)에만 씁니다. 판단 AI가 놓쳐도 이런 말이 있으면 마무리로 봅니다.
-const CLOSING_WORDS = /(해결(이|은|는)?\s*(된|됐|되었|다\s*됐)|감사합니다|고맙습니다|수고하세요|수고하셨습니다|들어가세요|안녕히)/;
-function saidClosing(state: CustomerState, customerText: string | undefined, wrapUpActive: boolean): boolean {
-  return state.endConversation || (wrapUpActive && CLOSING_WORDS.test(customerText ?? ""));
+//   (12/24 수정) '~면'과 '끊' 사이에 어떤 말이 와도(문장 안, 15자 이내) 경고로 봅니다. 예전에는 "저 그냥" 같은 정해진 말만 알아봐서
+//   "이런 식이면 저는 그냥 끊겠습니다", "이런 식이면 제가 직접 끊겠습니다"를 진짜 끊는 말로 보고 통화를 끝냈습니다.
+const CONDITIONAL_WARNING = /(면|시면)[^.!?\n]{0,15}끊/;
+// 쉬운 설명: (2026-12-28 사용자 결정) 통화는 고객이 실제로 '끊겠습니다·끊을게요' 같은 끊는 말을 했을 때만 끝납니다.
+//   화가 나서 끊든, 용건이 해결돼서 끊든 똑같습니다. 판단 AI가 '끝내려 함'으로 봐도 끊는 말이 없으면 이어 갑니다.
+//   "~면 끊겠습니다"처럼 조건이 붙은 말은 경고라서 끊는 말로 보지 않습니다.
+function saidHangup(customerText: string | undefined): boolean {
+  const t = customerText ?? "";
+  return HANGUP_WORDS.test(t) && !CONDITIONAL_WARNING.test(t);
 }
 /** 경고 단계에서 고객이 '경고'가 아니라 진짜 끊는 말을 했는지 (12/24 시뮬: 경고 문장을 판단 AI가 끊는 말로 봐서 바로 끝난 일이 있었음) */
-function hungUpInsteadOfWarning(state: CustomerState, customerText: string | undefined): boolean {
-  if (customerText == null) return state.endConversation;
-  return state.endConversation && !CONDITIONAL_WARNING.test(customerText);
+function hungUpInsteadOfWarning(customerText: string | undefined): boolean {
+  return saidHangup(customerText);
 }
 
 /** 이 감정 이상인 고객은 경고 없이 대화를 끝내지 않음 ('화남') */
@@ -157,23 +155,24 @@ export function decideTurnOutcome(input: {
   }
   const rage = input.rageStage ?? "none";
   // 쉬운 설명: (2026-12-24 사용자 결정) 용건이 해결되기 전에는 고객이 먼저 끊지 않습니다.
-  //   용건이 해결됐고 고객이 마무리 말("다 해결된 것 같아요. 감사합니다")을 했으면 '문제 해결'로 종료.
+  //   (2026-12-28 수정) 용건이 해결됐고 고객이 마무리 말과 함께 '끊겠습니다·끊을게요'를 실제로 말했을 때만 '문제 해결'로 종료.
+  //   예전에는 "감사합니다"만 해도 끝나서, 끊는 말 없이 통화가 끝났습니다. 끊는 말을 빼먹으면 다음 답변에도 마무리 지시가 계속 갑니다.
   //   해결 전에 끊는 것은 '매우 화남'의 경고 → 끊는 말 단계뿐입니다. 그 외에 판단 AI가 '끝내려 함'으로 봐도 이어 갑니다.
-  if (state.resolved && saidClosing(state, input.customerText, Boolean(input.resolvedAt))) {
+  if (state.resolved && saidHangup(input.customerText)) {
     out.endReason = "resolved";
     return out;
   }
   //   경고 단계(warn)에서 AI 고객이 경고 대신 실제로 끊는 말을 해 버렸다면, 어색하게 이어 가지 않고 끝냅니다
   //   ("~하면 끊을 거예요" 같은 경고 문장이면 끊는 말이 아니므로 이어 감 → 다음 답변이 '끊는 말' 단계).
-  if (state.endConversation && rage === "warn" && hungUpInsteadOfWarning(state, input.customerText)) {
+  if (rage === "warn" && hungUpInsteadOfWarning(input.customerText)) {
     out.endReason = "customer_left";
     return out;
   }
   // 쉬운 설명: 경고까지 하고 '끊는 말' 안내를 보냈을 때는, 고객이 실제로 끊는 말을 했을 때만 종료합니다 (2026-12-24 수정).
   //   예전에는 끊는 말을 했는지 확인하지 않고 '여전히 매우 화남'이면 끝내서, 고객이 질문하던 중에 통화가 뚝 끊기기도 했습니다.
   //   끊는 말을 안 했으면 대화를 이어 가고, 다음 답변에도 '끊는 말' 안내가 다시 갑니다(감정이 그대로면 rageStageFor 가 final).
-  //   판단 AI가 놓칠 때를 대비해 고객 말에 '끊겠습니다·끊을게요' 같은 말이 있으면 끊는 말로 봅니다('끊을 거예요'는 경고라서 제외).
-  if (rage === "final" && state.emotion >= MAX_EMOTION && saidHangup(state, input.customerText)) {
+  //   (2026-12-28) 판단 AI 판단과 상관없이 고객 말에 '끊겠습니다·끊을게요' 같은 말이 있어야만 끊는 말로 봅니다('끊을 거예요'는 경고라서 제외).
+  if (rage === "final" && state.emotion >= MAX_EMOTION && saidHangup(input.customerText)) {
     out.endReason = "customer_left";
     return out;
   }

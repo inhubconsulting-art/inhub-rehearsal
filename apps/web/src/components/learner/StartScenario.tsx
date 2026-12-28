@@ -5,13 +5,20 @@
  * 언제: 브리핑 화면 오른쪽.
  * 리뷰 포인트: 마이크 점검 안내 문구와 '먼저 인사해 주세요' 안내가 적절한지 확인하세요(PRD L-23).
  *         개인 연습(practice)일 때는 '시작 · 이용권 1회 차감'으로 바뀌고, 남은 이용권이 없으면 이용권 화면으로 안내합니다.
+ *         (2026-12-28) 시작 버튼을 누르면 15초 동안 브리핑을 한 번 더 크게 보여 주고 자동으로 연결합니다. [바로 시작]으로 건너뛸 수 있고,
+ *         [취소]로 돌아갈 수 있습니다. 상담(제한 시간)은 연결되는 순간 만들어지므로 읽는 15초는 상담 시간에서 빠지지 않습니다.
+ *         관리자 테스트(preview)도 같은 화면을 씁니다(이용권 차감 없음).
  * =====================
  */
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { ConversationMode } from "@inhub/shared";
+import type { ConversationMode, LearnerScenarioView } from "@inhub/shared";
 import { Button, ErrorText } from "@/components/ui";
+import { BriefingCard } from "@/components/learner/BriefingCard";
+
+/** 시작 전 브리핑을 다시 보여 주는 시간(초) */
+const READ_SECONDS = 15;
 
 /** 대화 방식 선택 + 마이크 점검 (PRD L-23) + 시작 */
 export function StartScenario({
@@ -21,6 +28,9 @@ export function StartScenario({
   channel,
   running,
   practice,
+  view,
+  preview,
+  initialMode,
 }: {
   /** 개인 연습이면 비워 둠 */
   cohortId?: string;
@@ -30,10 +40,23 @@ export function StartScenario({
   running: boolean;
   /** 개인 연습(이용권 차감)일 때: 남은 횟수 (DB 준비 전이면 null) */
   practice?: { balance: number | null };
+  /** 시작 전 15초 동안 다시 보여 줄 브리핑 */
+  view: LearnerScenarioView;
+  /** 관리자 테스트(미리보기 상담, 이용권 차감 없음) */
+  preview?: boolean;
+  /** 처음 선택된 대화 방식 (관리자 테스트 버튼에서 넘어올 때) */
+  initialMode?: ConversationMode;
 }) {
   const router = useRouter();
-  const preferred: ConversationMode = channel === "phone" && allowedModes.includes("voice") ? "voice" : allowedModes[0];
+  const preferred: ConversationMode =
+    initialMode && allowedModes.includes(initialMode)
+      ? initialMode
+      : channel === "phone" && allowedModes.includes("voice")
+        ? "voice"
+        : allowedModes[0];
   const [mode, setMode] = useState<ConversationMode>(preferred);
+  /** 시작 전 브리핑 카운트다운 (null 이면 안 보임) */
+  const [countdown, setCountdown] = useState<number | null>(null);
   const [micOk, setMicOk] = useState<boolean | null>(null);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -71,19 +94,40 @@ export function StartScenario({
     }
   }
 
-  async function start() {
-    setBusy(true);
+  // 쉬운 설명: 시작 버튼 → 브리핑 15초 → 자동 연결. 마이크 점검은 여기서 닫음(통화가 마이크를 새로 엶)
+  function start() {
     setError(null);
     cleanup.current();
-    const res = await fetch(practice ? "/api/practice/sessions" : "/api/sessions", {
+    setCountdown(READ_SECONDS);
+  }
+
+  useEffect(() => {
+    if (countdown === null || busy) return;
+    if (countdown <= 0) {
+      void connect();
+      return;
+    }
+    const t = setTimeout(() => setCountdown((c) => (c === null ? null : c - 1)), 1000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [countdown, busy]);
+
+  async function connect() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const url = preview ? `/api/scenarios/${scenarioId}/preview` : practice ? "/api/practice/sessions" : "/api/sessions";
+    const body = preview ? { mode } : practice ? { scenarioId, mode } : { cohortId, scenarioId, mode };
+    const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(practice ? { scenarioId, mode } : { cohortId, scenarioId, mode }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    const json = res ? ((await res.json().catch(() => ({}))) as { sessionId?: string; error?: string }) : {};
+    if (!res?.ok || !json.sessionId) {
       setBusy(false);
-      return setError(json.error);
+      setCountdown(null);
+      return setError(json.error ?? "연결하지 못했습니다. 다시 시도해 주세요.");
     }
     router.push(`/learn/session/${json.sessionId}`);
   }
@@ -138,6 +182,37 @@ export function StartScenario({
         </Button>
       )}
       <p className="text-xs text-slate-500">연결되면 상담원인 여러분이 먼저 인사해 주세요.</p>
+
+      {countdown !== null && (
+        <div role="dialog" aria-modal="true" aria-labelledby="pre-call-title" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h2 id="pre-call-title" className="text-lg font-bold">
+                  {view.title}
+                </h2>
+                <p className="text-sm text-slate-500">
+                  {busy ? "연결하고 있어요…" : <>고객 정보를 읽어 보세요. <b className="text-brand-600 tabular-nums">{countdown}초</b> 뒤 자동으로 연결돼요.</>}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" disabled={busy} onClick={() => setCountdown(null)}>
+                  취소
+                </Button>
+                <Button disabled={busy} onClick={() => void connect()}>
+                  {busy ? "연결 중…" : "바로 시작"}
+                </Button>
+              </div>
+            </div>
+            <div className="h-1 bg-slate-100" aria-hidden>
+              <div className="h-full bg-brand-500 transition-all duration-1000 ease-linear" style={{ width: `${((READ_SECONDS - (countdown ?? 0)) / READ_SECONDS) * 100}%` }} />
+            </div>
+            <div className="overflow-y-auto px-6 py-5">
+              <BriefingCard view={view} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

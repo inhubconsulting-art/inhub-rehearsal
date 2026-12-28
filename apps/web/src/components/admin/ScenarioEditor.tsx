@@ -6,6 +6,7 @@
  * 언제: 관리자가 시나리오를 만들거나 고칠 때.
  * 리뷰 포인트: 운영 관리자가 코드 없이 시나리오를 만들 수 있을 만큼 항목 이름과 설명이 이해하기 쉬운지 확인하세요(PRD 5장).
  *         (2026-12-28) 기본 정보에 분야·고객사·부서 드롭다운(ScenarioClassification)이 있고, 저장할 때 함께 보냅니다.
+ *         '테스트' 버튼은 수강생과 같은 브리핑 화면(/admin/scenarios/[id]/test)으로 갑니다.
  * =====================
  */
 import { useState } from "react";
@@ -458,20 +459,14 @@ export function ScenarioEditor({
                 <Button
                   variant="secondary"
                   disabled={busy}
-                  onClick={async () => {
-                    const j = await act(`/api/scenarios/${scenarioId}/preview`, "POST", { mode: "text" });
-                    if (j) router.push(`/learn/session/${j.sessionId}`);
-                  }}
+                  onClick={() => router.push(`/admin/scenarios/${scenarioId}/test?mode=text`)}
                 >
                   테스트 (텍스트)
                 </Button>
                 <Button
                   variant="secondary"
                   disabled={busy}
-                  onClick={async () => {
-                    const j = await act(`/api/scenarios/${scenarioId}/preview`, "POST", { mode: "voice" });
-                    if (j) router.push(`/learn/session/${j.sessionId}`);
-                  }}
+                  onClick={() => router.push(`/admin/scenarios/${scenarioId}/test?mode=voice`)}
                 >
                   테스트 (음성)
                 </Button>

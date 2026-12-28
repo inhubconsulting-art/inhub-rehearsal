@@ -44,6 +44,7 @@ export default async function ScenarioBriefing({
             allowedModes={cohort.allowed_modes}
             channel={view.channel}
             running={cohort.status === "running"}
+            view={view}
           />
         </Card>
       </div>
