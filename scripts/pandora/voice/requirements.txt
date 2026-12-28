@@ -1,0 +1,5 @@
+# 판도라 음성 분석(analyze_voice.py)에 필요한 파이썬 도구 (2026-12-28)
+# 설치: scripts/pandora/.venv/bin/python -m pip install -r scripts/pandora/voice/requirements.txt
+# 파이썬 도구 말고도 ffmpeg 프로그램이 필요합니다: 맥은 brew install ffmpeg, 리눅스 서버(GCP VM)는 sudo apt install ffmpeg
+praat-parselmouth>=0.4.4
+numpy>=1.26

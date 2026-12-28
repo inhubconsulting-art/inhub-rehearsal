@@ -50,6 +50,9 @@ import mask as pii  # noqa: E402  (가명처리 시험 도구를 그대로 다�
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xlsx_rubric as xr  # noqa: E402  (엑셀 평가표 읽기·통화 만족도 계산)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "voice"))
+import analyze_voice as av  # noqa: E402  (녹음 피치 분석, 2026-12-28)
+
 LOCAL = emo.ROOT / "pandora-local"
 # 쉬운 설명: 고객사 폴더. clients/<고객사>/평가표.xlsx (평가 기준 + 판정 예시가 한 파일).
 #   평가표_초안.xlsx 는 확인 전 초안이라 채점에 쓰지 않습니다(확정되면 이름을 평가표.xlsx 로 바꿈).
@@ -69,6 +72,10 @@ DEFAULT_SETTINGS = {
     # 쉬운 설명: 채점 AI의 생각 깊이(reasoning effort). 비우면 모델 기본값. 높일수록 점수가 덜 흔들리지만 느리고 비쌈.
     #   쓸 수 있는 값: none / low / medium / high (.env 의 PANDORA_EVAL_REASONING 이 있으면 그 값이 먼저)
     "evalReasoning": "",
+    # 쉬운 설명: 녹음 음성 분석 기준값 (2026-12-28). 관리자 테스트 녹음을 들어 보며 맞추는 중입니다.
+    #   highSemitones: 평소보다 몇 반음 높으면 '한 톤 높음' / flatSemitones: 높낮이 변화 폭이 몇 반음 미만이면 '딱딱'
+    #   fastCharsPerSec: 1초에 몇 글자 넘게 말하면 '빠름'
+    "voice": dict(av.DEFAULT_VOICE_SETTINGS),
 }
 
 
@@ -232,11 +239,28 @@ def pseudonymize(conv: dict, settings: dict) -> dict:
     return conv
 
 
-def transcript_block(lines: list[dict]) -> str:
+def transcript_block(lines: list[dict], voice: dict | None = None) -> str:
+    """대화 글. 녹음 분석이 있으면 상담사 줄 끝에 [음성: …] 메모를 붙임 (2026-12-28)."""
     who = {"learner": "상담사", "customer": "고객"}
+    vl = (voice or {}).get("lines") or {}
     return "# 대화 (대괄호 숫자 = 발화 번호 seq)\n" + "\n".join(
-        f"[{l['seq']}] {who.get(l['role'], l['role'])}: {l['content']}" for l in lines
+        f"[{l['seq']}] {who.get(l['role'], l['role'])}: {l['content']}"
+        + (av.voice_tag(vl.get(l["seq"])) if l["role"] == "learner" else "")
+        for l in lines
     )
+
+
+def rubric_with_voice(rubric: dict) -> dict:
+    """녹음 분석이 있을 때: 잠정 점수 항목(음성으로만 판단하던 '음성과 전달력' 등)을 AI 채점 항목으로 되돌림."""
+    if not rubric.get("provisional"):
+        return rubric
+    sat = {xr.SATISFACTION_ITEM} if rubric.get("satisfaction") else set()
+    return {
+        **rubric,
+        "items": [(n, lv) for n, lv in rubric["allItems"] if n not in sat],
+        "provisional": {},
+        "voiceItems": list(rubric["provisional"]),
+    }
 
 
 def emotion_block(models: emo.Models, er: dict) -> str:
@@ -309,8 +333,22 @@ def scoring_rules(rubric: dict) -> str:
         L.append(f"  {_quote_list(skip)} itemScores 에 넣지 않습니다(프로그램이 처리합니다).")
     L += [
         "- reason: 원문 '점수별 판정 기준'의 어느 단계에 해당하는지(원문 표현을 살려)와 근거를 한두 문장으로. 근거 상담사 발화 번호를 evidenceSeqs 에.",
-        "- 이 상담은 녹음 없이 글로 받아쓴 전사문만 있습니다. 전사문 처리:",
     ]
+    vitems = rubric.get("voiceItems") or []
+    if vitems:
+        L += [
+            "- 이 상담은 녹음이 있습니다. 상담사 발화 끝의 [음성: …] 메모와 '# 음성 분석' 요약은 녹음을 숫자로 잰 결과입니다",
+            "  (상담사 본인의 평소 목소리 대비 높이·높낮이 변화·말 빠르기만 잼).",
+            f"  · {_quote_list(vitems)} 이 메모와 엑셀 원문·신호어 사전으로 채점합니다. 메모 뜻:",
+            "    [음성: 한 톤 높음] = 신호어 사전의 [한 톤 높음](밝은 음성), [음성: 평이] = 평소 높이 그대로(원문의 '사무적·평이한 톤'에 가까움),",
+            "    [음성: 딱딱] = [딱딱], [음성: 빠름] = [빠름].",
+            "  · 통화 전체 흐름으로 판단합니다(예: 처음만 한 톤 높고 뒤로 평이·딱딱이 이어지면 원문대로 낮은 단계). 고객 되묻기·번호 끊어 읽기처럼",
+            "    글로 보이는 신호도 함께 봅니다. 메모가 없는 줄(짧은 말)은 판단 근거에서 뺍니다.",
+            "  · 메모가 재지 않는 것(소리 크기 '작음', 발음 '또박또박', 불쾌한 어조·한숨)은 추정하지 않습니다. 필요하면 reviewNotes 에 적습니다.",
+            "- 그 밖의 전사문 처리:",
+        ]
+    else:
+        L.append("- 이 상담은 녹음 없이 글로 받아쓴 전사문만 있습니다. 전사문 처리:")
     auto_notes = [f"'{n}' 잠정 점수" for n in prov]
     if xr.GREETING_ITEM in item_names:
         top = dict(rubric["allItems"])[xr.GREETING_ITEM][0]
@@ -573,10 +611,17 @@ def build_instructions(use_fewshot: bool, rubric: dict) -> str:
     return text
 
 
-def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, rubric: dict) -> dict:
+def evaluate(
+    client, model: str, conv: dict, sc_text: str, emo_text: str, use_fewshot: bool, rubric: dict, voice: dict | None = None
+) -> dict:
+    # 쉬운 설명: 녹음 분석(줄별 메모)이 있으면 '음성과 전달력'을 잠정 점수 대신 AI가 채점 (2026-12-28)
+    has_voice = bool(voice and voice.get("ok") and voice.get("summary", {}).get("judgedLines"))
+    if has_voice:
+        rubric = rubric_with_voice(rubric)
     instructions = build_instructions(use_fewshot, rubric)
     # 쉬운 설명: 가명처리한 대화(sendLines)가 있으면 그걸 보냄 (원문은 노트북에만)
-    user_input = f"{sc_text}\n\n{emo_text}\n\n{transcript_block(conv.get('sendLines') or conv['lines'])}"
+    voice_text = f"\n\n{av.summary_text(voice)}" if has_voice else ""
+    user_input = f"{sc_text}\n\n{emo_text}{voice_text}\n\n{transcript_block(conv.get('sendLines') or conv['lines'], voice if has_voice else None)}"
     started = time.time()
     effort = os.environ.get("PANDORA_EVAL_REASONING") or load_settings().get("evalReasoning") or ""
     res = client.responses.create(
@@ -589,6 +634,17 @@ def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fe
     raw = json.loads(res.output_text)
     learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
     out = postprocess_excel(raw, learner_seqs, rubric)
+    if has_voice:
+        for x in out["items"]:
+            if x["item"] in rubric.get("voiceItems", []):
+                x["voice"] = True  # 웹 리포트에 '녹음으로 채점' 표시
+        for name in rubric.get("voiceItems", []):
+            out["reviewNotes"].insert(0, {
+                "item": name,
+                "note": "녹음을 숫자로 잰 결과(높이·높낮이·빠르기)로 채점했어요. 기준값을 맞추는 중이라 녹음을 들어 확인해 주세요. 소리 크기·발음·불쾌한 어조는 재지 않아요.",
+            })
+    if voice and voice.get("ok"):
+        out["voice"] = voice
     out["rubric"] = rubric_summary(rubric)
     u = res.usage
     out["meta"] = {
@@ -599,6 +655,7 @@ def evaluate(client, model: str, conv: dict, sc_text: str, emo_text: str, use_fe
         "client": rubric["name"],
         "seconds": round(time.time() - started, 1),
         "pseudonymized": bool(conv.get("pii", {}).get("on")),
+        "voice": has_voice,
         "piiCount": conv.get("pii", {}).get("count", 0),
         "input_tokens": getattr(u, "input_tokens", None),
         "cached_tokens": getattr(getattr(u, "input_tokens_details", None), "cached_tokens", None),
@@ -975,12 +1032,15 @@ def web_result(ev: dict, emotion: dict, learner_seqs: set[int]) -> dict:
                     "fixed": bool(x.get("fixed")),
                     "provisional": bool(x.get("provisional")),
                     "computed": bool(x.get("computed")),
+                    "voice": bool(x.get("voice")),
                     "reason": x.get("reason", ""),
                     "evidenceSeqs": x.get("evidenceSeqs", []),
                 }
                 for x in ev["items"]
             ],
             "voiceItems": [],  # 예전 md 평가표의 음성 전용 항목 칸 (지금은 잠정 점수로 items 에 들어감)
+            # 쉬운 설명: 녹음 음성 분석 결과 (2026-12-28, 관리자 리포트 표·기준값 맞추기용). 녹음이 없으면 없음
+            **({"voice": ev["voice"]} if ev.get("voice") else {}),
             "textScore": ev["textScore"],
             "textMax": ev["textMax"],
             "emotionReview": ev["emotionReview"],
@@ -1064,7 +1124,16 @@ def score_session(
     print(f"감정 분석: {conv['title']}", file=sys.stderr)
     er = emo.analyze_conversation(models, conv)
     pseudonymize(conv, settings)  # 감정 분석(원문) 다음, OpenAI 로 보내기 전
-    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, rubric)
+    # 쉬운 설명: 녹음이 있는 상담(관리자 테스트 등)이면 음성 분석 (2026-12-28). 실패해도 채점은 지금처럼 계속(음성 7점 잠정)
+    voice = None
+    try:
+        url, key = _db()
+        voice = av.analyze_session(url, key, session_id, settings.get("voice"))
+        if voice:
+            print(f"  음성 분석: {av.summary_text(voice).splitlines()[2] if voice.get('ok') else voice.get('note')}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ※ 음성 분석 실패 (음성은 잠정 점수로 채점): {e}", file=sys.stderr)
+    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, rubric, voice)
     result = web_result(ev, emotion_for_web(models, er), learner_seqs)
     if save:
         save_to_db(session_id, result, model)

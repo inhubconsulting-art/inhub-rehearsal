@@ -21,6 +21,8 @@ export interface PandoraItem {
   fixed: boolean;
   /** (엑셀 평가표) 음성 확인 전 잠정 점수 (예: 음성과 전달력 7점, 맞이인사 성명 잠정 인정) */
   provisional?: boolean;
+  /** 녹음 음성 분석으로 채점한 항목 (2026-12-28, '음성과 전달력' 등). 없으면 글로 채점 */
+  voice?: boolean;
   /** (엑셀 평가표) AI 판정으로 프로그램이 계산한 점수 (통화 만족도) */
   computed?: boolean;
   reason: string;
@@ -88,7 +90,8 @@ export interface PandoraBlock {
     turningPoints: PandoraTurningPoint[];
   };
   /** rubric: 채점에 쓴 평가표 이름 (예: "안산도시공사"). 2026-12-18 이전 결과에는 없음 */
-  meta: { model?: string; client?: string | null; rubric?: string; seconds?: number };
+  /** voice: 녹음 음성 분석으로 음성 항목을 채점했는지 (2026-12-28) */
+  meta: { model?: string; client?: string | null; rubric?: string; seconds?: number; voice?: boolean };
   warnings: string[];
   /** 'excel' 이면 엑셀 평가표 결과(version 2): 기본 100점 + 가감점, 아래 칸이 있음. 없으면 md 평가표(100점 환산) */
   format?: "excel";

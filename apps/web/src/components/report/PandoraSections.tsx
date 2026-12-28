@@ -8,6 +8,7 @@
  *         100점으로 환산한 값입니다. 강사가 점수를 보정하면 보정 점수가 크게 보입니다.
  *         (엑셀 평가표, pd.format === "excel") 총점 = 기본 100점 + 가감점. 가점·감점 줄, 통화 만족도 판정 근거(C1~C6),
  *         평가자 확인 필요(잠정 점수 등), 습관어 피드백을 더 보여 줍니다. '잠정'은 음성 확인 전 점수예요.
+ *         (2026-12-28) 녹음이 있는 상담은 판도라가 녹음으로 '음성과 전달력'을 채점해서 '녹음으로 채점'이라고 표시합니다(자세한 숫자는 안 보여 줌).
  * =====================
  */
 import {
@@ -78,8 +79,10 @@ export function PandoraHeader({
           <p className="text-lg font-semibold leading-snug">{res.oneLineSummary}</p>
           {pd.format === "excel" ? (
             <p className="mt-1 text-xs text-slate-500">
-              기본 {pd.items.length}항목(100점)에 가점·감점을 더했어요. 녹음 없이 대화 글로 채점해서, 음성으로 확인할 부분은 잠정 점수예요(아래
-              &lsquo;평가자 확인 필요&rsquo;).
+              기본 {pd.items.length}항목(100점)에 가점·감점을 더했어요.{" "}
+              {pd.meta.voice
+                ? "음성과 전달력은 녹음으로 채점했어요(아래 '평가자 확인 필요')."
+                : <>녹음 없이 대화 글로 채점해서, 음성으로 확인할 부분은 잠정 점수예요(아래 &lsquo;평가자 확인 필요&rsquo;).</>}
             </p>
           ) : (
             <p className="mt-1 text-xs text-slate-500">
@@ -125,6 +128,7 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
                         <span className={`text-lg font-bold ${scoreTone(x.score, x.max)}`}>{x.score ?? "-"}</span>
                         <span className="text-xs text-slate-400"> / {x.max}</span>
                         {x.provisional && <div className="text-[11px] font-medium text-amber-600">잠정</div>}
+                        {x.voice && <div className="text-[11px] font-medium text-brand-600">녹음으로 채점</div>}
                         {x.computed && <div className="text-[11px] font-medium text-violet-600">판정절차 계산</div>}
                       </>
                     )}
@@ -176,7 +180,7 @@ export function PandoraBody({ pd, messages }: { pd: PandoraBlock; messages: Mess
                   </td>
                   <td className="py-2.5 text-xs text-slate-500">
                     기본 {pd.baseScore} / 100 + 가감점 {signed(pd.adjustTotal ?? 0)} = {Math.max(0, Math.min(100, (pd.baseScore ?? 0) + (pd.adjustTotal ?? 0)))}점
-                    (0~100점) · 잠정 점수 포함
+                    (0~100점){pd.items.some((x) => x.provisional) ? " · 잠정 점수 포함" : ""}
                   </td>
                 </tr>
               ) : (
