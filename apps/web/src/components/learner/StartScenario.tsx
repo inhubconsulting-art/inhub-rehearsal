@@ -204,7 +204,7 @@ export function StartScenario({
         </>
       ) : (
         <Button size="lg" className="w-full" onClick={start} disabled={busy || !running || baselineMissing}>
-          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : baselineMissing ? "평소 목소리 3문장을 먼저 읽어 주세요" : "고객 연결하기"}
+          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : baselineMissing ? "마이크 점검 3문장을 먼저 읽어 주세요" : "고객 연결하기"}
         </Button>
       )}
       <p className="text-xs text-slate-500">연결되면 상담원인 여러분이 먼저 인사해 주세요.</p>
