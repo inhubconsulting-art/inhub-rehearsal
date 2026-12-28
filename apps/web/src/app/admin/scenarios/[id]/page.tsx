@@ -13,6 +13,7 @@ import { loadScenarioContent } from "@/lib/domain";
 import { AppShell } from "@/components/AppShell";
 import { PageHeader } from "@/components/ui";
 import { ScenarioEditor } from "@/components/admin/ScenarioEditor";
+import { loadTaxonomy } from "@/lib/scenarioTree";
 
 export default async function EditScenario({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -20,7 +21,7 @@ export default async function EditScenario({ params }: { params: Promise<{ id: s
   const { data } = await adminClient().from("scenarios").select("*").eq("id", id).maybeSingle();
   if (!data) notFound();
   const row = data as ScenarioRow;
-  const content = await loadScenarioContent(id, row.current_version);
+  const [content, taxonomy] = await Promise.all([loadScenarioContent(id, row.current_version), loadTaxonomy()]);
   const { data: versions } = await adminClient()
     .from("scenario_versions")
     .select("version, created_at")
@@ -29,7 +30,17 @@ export default async function EditScenario({ params }: { params: Promise<{ id: s
   return (
     <AppShell user={u}>
       <PageHeader title={row.title} description={`현재 v${row.current_version} · 버전 ${versions?.length ?? 1}개`} />
-      <ScenarioEditor initial={content} scenarioId={id} status={row.status} />
+      <ScenarioEditor
+        initial={content}
+        scenarioId={id}
+        status={row.status}
+        taxonomy={taxonomy}
+        classification={{
+          category: row.category === "leadership" ? "leadership" : "cs",
+          clientId: row.client_id ?? null,
+          departmentId: row.department_id ?? null,
+        }}
+      />
     </AppShell>
   );
 }

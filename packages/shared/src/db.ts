@@ -47,6 +47,29 @@ export interface ScenarioRow {
   updated_at: string;
   /** '연습하기'(개인 연습)에 보여줄지 (마이그레이션 전에는 없음) */
   practice_public?: boolean;
+  /** 분야 cs/leadership, 고객사·부서 id (20261228 마이그레이션 전에는 없음, 비어 있으면 미분류) */
+  category?: string;
+  client_id?: string | null;
+  department_id?: string | null;
+}
+
+/** 고객사 (시나리오 분류용, 관리자 '고객사·부서' 화면) */
+export interface ClientRow {
+  id: string;
+  name: string;
+  sort: number;
+  hidden: boolean;
+  created_at: string;
+}
+
+/** 고객사별 부서 */
+export interface DepartmentRow {
+  id: string;
+  client_id: string;
+  name: string;
+  sort: number;
+  hidden: boolean;
+  created_at: string;
 }
 
 export interface ScenarioVersionRow {

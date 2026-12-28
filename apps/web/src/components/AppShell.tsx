@@ -43,31 +43,28 @@ function navFor(role: CurrentUser["profile"]["role"]): NavGroup[] {
       },
     ];
   }
-  const groups: NavGroup[] = [{ title: "운영", items: [{ href: "/instructor", label: "교육 차수", icon: "class" }] }];
-  if (role === "admin") {
-    groups.push(
-      {
-        title: "콘텐츠",
-        items: [
-          { href: "/admin/scenarios", label: "시나리오", icon: "book" },
-          { href: "/admin/lexicon", label: "표현 목록", icon: "quote" },
-          { href: "/admin/exams", label: "모의고사 문항", icon: "exam", soon: "곧 출시" },
-        ],
-      },
-      {
-        title: "관리",
-        items: [
-          { href: "/admin/users", label: "사용자·이용권", icon: "users" },
-          { href: "/admin/usage", label: "사용량·비용", icon: "coin" },
-          { href: "/admin/analytics", label: "분석", icon: "chart" },
-        ],
-      },
-    );
-  }
-  groups.push(
+  // 쉬운 설명: (2026-12-28) 모두가 쓰는 메뉴를 위에, 관리자만 쓰는 메뉴는 맨 아래 '관리' 한 묶음으로.
+  //   교육 차수는 강사도 쓰므로 '운영'에 둡니다. '표현 목록'은 판도라 평가로 대체될 예정이라 메뉴에서만 숨겼습니다
+  //   (주소 /admin/lexicon 은 그대로 동작, 교육 차수 분석이 아직 이 목록을 씀).
+  const groups: NavGroup[] = [
     { title: "연습", items: [{ href: "/practice", label: "연습하기", icon: "play" }] },
+    { title: "운영", items: [{ href: "/instructor", label: "교육 차수", icon: "class" }] },
     { title: "계정", items: [{ href: "/account", label: "내 계정", icon: "user" }] },
-  );
+  ];
+  if (role === "admin") {
+    groups.push({
+      title: "관리 (관리자 전용)",
+      divider: true,
+      items: [
+        { href: "/admin/scenarios", label: "시나리오", icon: "book" },
+        { href: "/admin/clients", label: "고객사·부서", icon: "building" },
+        { href: "/admin/exams", label: "모의고사 문항", icon: "exam", soon: "곧 출시" },
+        { href: "/admin/users", label: "사용자·이용권", icon: "users" },
+        { href: "/admin/usage", label: "사용량·비용", icon: "coin" },
+        { href: "/admin/analytics", label: "분석", icon: "chart" },
+      ],
+    });
+  }
   return groups;
 }
 

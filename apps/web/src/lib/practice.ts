@@ -83,16 +83,20 @@ export interface PracticeScenario {
   type: string;
   difficulty: string;
   current_version: number;
+  /** 분야·고객사·부서 (20261228 SQL 실행 전에는 없음 → 모두 CS·미분류로 보임) */
+  category?: string;
+  client_id?: string | null;
+  department_id?: string | null;
 }
 
 /** 개인 연습에 공개된(게시됨 + 공개 표시 켬) 시나리오 */
 export async function listPracticeScenarios(): Promise<PracticeScenario[]> {
-  const { data, error } = await adminClient()
-    .from("scenarios")
-    .select("id, title, industry, type, difficulty, current_version")
-    .eq("status", "published")
-    .eq("practice_public", true)
-    .order("updated_at", { ascending: false });
+  const query = (cols: string) =>
+    adminClient().from("scenarios").select(cols).eq("status", "published").eq("practice_public", true).order("updated_at", { ascending: false });
+  // 쉬운 설명: 분류 칸이 아직 없는 DB(SQL 실행 전)에서도 목록이 비지 않도록, 실패하면 예전 칸만 다시 읽음
+  const base = "id, title, industry, type, difficulty, current_version";
+  let { data, error } = await query(`${base}, category, client_id, department_id`);
+  if (error) ({ data, error } = await query(base));
   if (error) return [];
-  return (data ?? []) as PracticeScenario[];
+  return (data ?? []) as unknown as PracticeScenario[];
 }
