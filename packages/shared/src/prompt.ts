@@ -19,7 +19,7 @@ import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./fl
 //   2026-12-24.1: 판단 AI가 상담원의 잘한 행동(사과+해결책, 공감)을 고르고, AI 고객 피드백에 '그 점을 인정하라'를 넣음.
 //                 통화 중 피드백을 '최신 하나'로 정리(OpenAI 기본은 지시문 통째로 갱신, GPT-Live·Gemini는 갱신 머리말).
 //   2026-12-24.2: 경고·끊는 말·잘한 행동은 대답 직전 쪽지(buildTurnNote)로 분리. 말 끊김 쪽지에 '이번 한 번만'·되풀이 금지.
-export const PROMPT_VERSION = "2026-12-24.6";
+export const PROMPT_VERSION = "2026-12-24.7";
 
 export interface TranscriptLine {
   seq: number;
@@ -133,6 +133,8 @@ export function buildCustomerInstructions(c: ScenarioContent, mode: "text" | "vo
 
 ## 고객이 아는 사실
 ${bullets(c.customerKnowledge)}
+- 상담원이 본인 확인 정보(이름·연락처·생년월일·주소 등)를 물으면, 위에 없더라도 그럴듯한 값을 지어 바로 답합니다(실습용 가상 정보).
+  "지금은 말씀드릴 수 없어요"처럼 버티지 않습니다. 한 번 말한 값은 대화 끝까지 똑같이 유지합니다.
 
 ## 감정이 올라가는 경우
 ${bullets(c.dynamics.escalateWhen)}
