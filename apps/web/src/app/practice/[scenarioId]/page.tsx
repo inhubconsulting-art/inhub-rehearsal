@@ -41,7 +41,7 @@ export default async function PracticeBriefing({ params }: { params: Promise<{ s
           <BriefingCard view={view} />
         </Card>
         <Card className="h-fit">
-          <StartScenario scenarioId={scenarioId} allowedModes={["text", "voice"]} channel={view.channel} running practice={{ balance }} />
+          <StartScenario scenarioId={scenarioId} allowedModes={["text", "voice"]} channel={view.channel} running practice={{ balance }} view={view} />
         </Card>
       </div>
     </AppShell>

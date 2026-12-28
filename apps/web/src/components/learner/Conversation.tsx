@@ -5,6 +5,7 @@
  *     있습니다.
  * 언제: 대화하는 동안 내내.
  * 리뷰 포인트: 실제 상담 프로그램처럼 아래쪽 조작줄에 [↪ 연결·이관]과 [대화 종료]를 양 끝에 둡니다(위쪽은 정보만).
+ *         (2026-12-28) 오른쪽 정보 칸은 상담사가 끌어서 폭을 바꿀 수 있습니다(ResizableSidePanel, 이 브라우저에 기억).
  *         고객이 연결을 받아들이면 대화 말풍선 사이에 '연결·이관' 제안 카드가 뜨고, 브리핑의 '연결할 수 있는 곳' 옆
  *         [연결] 버튼으로도 바로 열 수 있습니다.
  *         남은 1분 경고, 시간 종료 시 자동 종료, 대화가 끝나면 리포트로 이동(PRD L-25, L-30), 음성 실패 시
@@ -22,6 +23,7 @@ import { browserClient } from "@/lib/supabase/client";
 import { Button, ErrorText, Textarea } from "@/components/ui";
 import { EmotionMeter } from "@/components/EmotionMeter";
 import { BriefingCard } from "./BriefingCard";
+import { ResizableSidePanel } from "./ResizableSidePanel";
 import { HandoffDialog } from "./HandoffDialog";
 import { useVoiceCall } from "./useVoiceCall";
 import { uniqueTopic } from "@/lib/realtime";
@@ -408,10 +410,10 @@ export function Conversation(props: {
         </div>
 
         {showBriefing && (
-          <aside className="hidden w-80 shrink-0 space-y-5 overflow-y-auto border-l border-slate-200 bg-white p-4 md:block">
+          <ResizableSidePanel>
             {view.showEmotionToLearner && <EmotionMeter level={emotion} />}
             <BriefingCard view={view} compact onHandoff={ending ? undefined : openHandoff} />
-          </aside>
+          </ResizableSidePanel>
         )}
       </div>
     </div>
