@@ -8,6 +8,8 @@
  *         (2026-12-28) 시작 버튼을 누르면 15초 동안 브리핑을 한 번 더 크게 보여 주고 자동으로 연결합니다. [바로 시작]으로 건너뛸 수 있고,
  *         [취소]로 돌아갈 수 있습니다. 상담(제한 시간)은 연결되는 순간 만들어지므로 읽는 15초는 상담 시간에서 빠지지 않습니다.
  *         관리자 테스트(preview)도 같은 화면을 씁니다(이용권 차감 없음).
+ *         (2026-12-28) 녹음 스위치가 켜진 음성 상담은 마이크 점검 대신 '평소 목소리 3문장 읽기'(BaselineReader)를 해야 시작할 수 있고,
+ *         연결 직후 그 3문장 녹음을 보관함에 올립니다(판도라 피치 분석의 기준점).
  * =====================
  */
 import { useEffect, useRef, useState } from "react";
@@ -16,6 +18,8 @@ import { useRouter } from "next/navigation";
 import type { ConversationMode, LearnerScenarioView } from "@inhub/shared";
 import { Button, ErrorText } from "@/components/ui";
 import { BriefingCard } from "@/components/learner/BriefingCard";
+import { BaselineReader, type BaselineResult } from "@/components/learner/BaselineReader";
+import { uploadRecordingPiece } from "@/lib/recordingClient";
 
 /** 시작 전 브리핑을 다시 보여 주는 시간(초) */
 const READ_SECONDS = 15;
@@ -31,6 +35,8 @@ export function StartScenario({
   view,
   preview,
   initialMode,
+  recordVoice,
+  learnerName,
 }: {
   /** 개인 연습이면 비워 둠 */
   cohortId?: string;
@@ -46,6 +52,10 @@ export function StartScenario({
   preview?: boolean;
   /** 처음 선택된 대화 방식 (관리자 테스트 버튼에서 넘어올 때) */
   initialMode?: ConversationMode;
+  /** 음성 상담을 녹음하는지 (녹음 스위치). 켜져 있으면 평소 목소리 3문장 읽기가 필수 */
+  recordVoice?: boolean;
+  /** 평소 목소리 첫 문장에 넣을 내 이름 */
+  learnerName?: string;
 }) {
   const router = useRouter();
   const preferred: ConversationMode =
@@ -57,6 +67,10 @@ export function StartScenario({
   const [mode, setMode] = useState<ConversationMode>(preferred);
   /** 시작 전 브리핑 카운트다운 (null 이면 안 보임) */
   const [countdown, setCountdown] = useState<number | null>(null);
+  /** 평소 목소리 3문장 녹음 (다 읽으면 채워짐) */
+  const [baseline, setBaseline] = useState<BaselineResult | null>(null);
+  const needBaseline = Boolean(recordVoice) && mode === "voice";
+  const baselineMissing = needBaseline && !baseline;
   const [micOk, setMicOk] = useState<boolean | null>(null);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -129,6 +143,16 @@ export function StartScenario({
       setCountdown(null);
       return setError(json.error ?? "연결하지 못했습니다. 다시 시도해 주세요.");
     }
+    // 쉬운 설명: 평소 목소리 3문장을 이 상담의 녹음 보관함에 올린 뒤 통화로 넘어감 (최대 8초 기다림, 실패해도 진행)
+    if (needBaseline && baseline) {
+      const sid = json.sessionId;
+      await Promise.race([
+        Promise.allSettled(
+          baseline.blobs.map((blob, i) => uploadRecordingPiece({ sessionId: sid, kind: "baseline", index: i + 1, blob, format: baseline.format })),
+        ),
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
+    }
     router.push(`/learn/session/${json.sessionId}`);
   }
 
@@ -144,7 +168,9 @@ export function StartScenario({
         )}
       </div>
 
-      {mode === "voice" && (
+      {needBaseline && <BaselineReader name={learnerName ?? ""} onDone={setBaseline} />}
+
+      {mode === "voice" && !needBaseline && (
         <div className="rounded-lg border border-slate-200 p-3 text-sm">
           <div className="mb-2 flex items-center justify-between">
             <span className="font-medium">마이크 점검</span>
@@ -166,7 +192,7 @@ export function StartScenario({
       <ErrorText>{error}</ErrorText>
       {practice ? (
         <>
-          <Button size="lg" className="w-full" onClick={start} disabled={busy || practice.balance === 0 || practice.balance === null}>
+          <Button size="lg" className="w-full" onClick={start} disabled={busy || baselineMissing || practice.balance === 0 || practice.balance === null}>
             {busy ? "연결 중…" : practice.balance === null ? "개인 연습 준비 중" : practice.balance === 0 ? "남은 이용권이 없어요" : "시작 · 이용권 1회 차감"}
           </Button>
           <p className="text-xs text-slate-500">
@@ -177,8 +203,8 @@ export function StartScenario({
           </p>
         </>
       ) : (
-        <Button size="lg" className="w-full" onClick={start} disabled={busy || !running}>
-          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : "고객 연결하기"}
+        <Button size="lg" className="w-full" onClick={start} disabled={busy || !running || baselineMissing}>
+          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : baselineMissing ? "평소 목소리 3문장을 먼저 읽어 주세요" : "고객 연결하기"}
         </Button>
       )}
       <p className="text-xs text-slate-500">연결되면 상담원인 여러분이 먼저 인사해 주세요.</p>

@@ -13,6 +13,7 @@ import { AppShell } from "@/components/AppShell";
 import { Card, PageHeader } from "@/components/ui";
 import { BriefingCard } from "@/components/learner/BriefingCard";
 import { StartScenario } from "@/components/learner/StartScenario";
+import { getRecordingSettings } from "@/lib/recording";
 
 export default async function ScenarioBriefing({
   params,
@@ -28,6 +29,7 @@ export default async function ScenarioBriefing({
   if (!cs) notFound();
   const content = await loadScenarioContent(scenarioId, cs.scenario_version);
   const view = toLearnerView(content);
+  const rec = await getRecordingSettings();
   const minutes = Math.round((cohort.time_limit_sec ?? content.timeLimitSec) / 60);
 
   return (
@@ -45,6 +47,8 @@ export default async function ScenarioBriefing({
             channel={view.channel}
             running={cohort.status === "running"}
             view={view}
+            recordVoice={rec.ok && rec.cohort}
+            learnerName={u.profile.name}
           />
         </Card>
       </div>

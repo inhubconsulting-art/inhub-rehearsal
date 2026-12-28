@@ -6,6 +6,7 @@
  * 언제: 대화하는 동안 내내.
  * 리뷰 포인트: 실제 상담 프로그램처럼 아래쪽 조작줄에 [↪ 연결·이관]과 [대화 종료]를 양 끝에 둡니다(위쪽은 정보만).
  *         (2026-12-28) 오른쪽 정보 칸은 상담사가 끌어서 폭을 바꿀 수 있습니다(ResizableSidePanel, 이 브라우저에 기억).
+ *         (2026-12-28) 녹음 스위치가 켜진 음성 상담은 위쪽에 '녹음 중'이 보이고, 끝날 때 마지막 녹음 조각까지 올린 뒤 넘어갑니다.
  *         고객이 연결을 받아들이면 대화 말풍선 사이에 '연결·이관' 제안 카드가 뜨고, 브리핑의 '연결할 수 있는 곳' 옆
  *         [연결] 버튼으로도 바로 열 수 있습니다.
  *         남은 1분 경고, 시간 종료 시 자동 종료, 대화가 끝나면 리포트로 이동(PRD L-25, L-30), 음성 실패 시
@@ -26,6 +27,7 @@ import { BriefingCard } from "./BriefingCard";
 import { ResizableSidePanel } from "./ResizableSidePanel";
 import { HandoffDialog } from "./HandoffDialog";
 import { useVoiceCall } from "./useVoiceCall";
+import { useCallRecorder } from "./useCallRecorder";
 import { uniqueTopic } from "@/lib/realtime";
 
 export interface ChatLine {
@@ -43,6 +45,8 @@ export function Conversation(props: {
   startedAt: string;
   timeLimitSec: number;
   initialEmotion: number;
+  /** 이 상담을 녹음하는지 (녹음 스위치, 2026-12-28) */
+  recordAudio?: boolean;
 }) {
   const { sessionId, view } = props;
   const router = useRouter();
@@ -76,11 +80,16 @@ export function Conversation(props: {
     setLines((prev) => (prev.some((p) => p.seq === l.seq) ? prev : [...prev, l].sort((a, b) => a.seq - b.seq)));
   }, []);
 
+  // 쉬운 설명: 녹음이 켜진 상담이면 녹음기 (상담원·고객 목소리 따로, 10초마다 올림)
+  const recorder = useCallRecorder(sessionId, Boolean(props.recordAudio) && props.mode === "voice");
+  const stopRecorder = recorder.stop;
+
   const goReport = useCallback(() => {
     if (endedRef.current) return;
     endedRef.current = true;
-    router.replace(`/learn/report/${sessionId}`);
-  }, [router, sessionId]);
+    // 녹음 중이면 마지막 조각까지 올린 뒤 넘어감 (최대 몇 초)
+    void stopRecorder().finally(() => router.replace(`/learn/report/${sessionId}`));
+  }, [router, sessionId, stopRecorder]);
 
   /** 종료 이유를 안내하고 3.5초 뒤 리포트로 이동 (한 번만) */
   const noticeShownRef = useRef(false);
@@ -258,7 +267,7 @@ export function Conversation(props: {
   }
 
   // ───── 음성 모드 ─────
-  const voice = useVoiceCall(sessionId, mode === "voice");
+  const voice = useVoiceCall(sessionId, mode === "voice", { onAudio: recorder.attach });
   useEffect(() => {
     customerSpeakingRef.current = voice.customerSpeaking;
   }, [voice.customerSpeaking]);
@@ -296,7 +305,13 @@ export function Conversation(props: {
             고객 {view.persona.name} · {mode === "voice" ? "음성 통화" : "텍스트 채팅"}
           </div>
         </div>
-        <div className={`ml-auto font-mono text-lg tabular-nums ${remaining <= 60 ? "text-rose-600" : "text-slate-700"}`}>
+        {recorder.recording && (
+          <span className="ml-auto inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700" title="관리자 테스트 녹음 (피치 분석용)">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" aria-hidden />
+            녹음 중
+          </span>
+        )}
+        <div className={`${recorder.recording ? "" : "ml-auto "}font-mono text-lg tabular-nums ${remaining <= 60 ? "text-rose-600" : "text-slate-700"}`}>
           {mm}:{ss}
         </div>
         <Button variant="secondary" size="sm" onClick={() => setShowBriefing((v) => !v)}>

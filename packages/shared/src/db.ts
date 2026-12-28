@@ -145,6 +145,10 @@ export interface SessionRow {
   handoff?: SessionHandoff | null;
   /** 리포트 전에 '내 멘트 고쳐 보기'를 거쳐야 하는지 (연습하기·관리자 테스트, 20261228010000 마이그레이션 전에는 없음) */
   rewrite_required?: boolean;
+  /** 이 상담을 녹음하는지 (녹음 스위치, 20261228020000 마이그레이션 전에는 없음) */
+  record_audio?: boolean;
+  /** 녹음 정보: 브라우저 녹음 시작 시각(ms)·형식·평소 목소리 3문장 여부 */
+  recording?: { startedAt?: number; mimeType?: string; ext?: string; baseline?: boolean } | null;
 }
 
 /** 상담사가 '내 멘트 고쳐 보기'에서 고친 말 (원래 대화는 messages 에 그대로) */

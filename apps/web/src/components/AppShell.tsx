@@ -58,6 +58,7 @@ function navFor(role: CurrentUser["profile"]["role"]): NavGroup[] {
       items: [
         { href: "/admin/scenarios", label: "시나리오", icon: "book" },
         { href: "/admin/clients", label: "고객사·부서", icon: "building" },
+        { href: "/admin/recording", label: "녹음·음성 분석", icon: "mic" },
         { href: "/admin/exams", label: "모의고사 문항", icon: "exam", soon: "곧 출시" },
         { href: "/admin/users", label: "사용자·이용권", icon: "users" },
         { href: "/admin/usage", label: "사용량·비용", icon: "coin" },

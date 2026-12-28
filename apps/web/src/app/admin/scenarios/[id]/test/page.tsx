@@ -15,6 +15,7 @@ import { AppShell } from "@/components/AppShell";
 import { Card, LinkButton, PageHeader } from "@/components/ui";
 import { BriefingCard } from "@/components/learner/BriefingCard";
 import { StartScenario } from "@/components/learner/StartScenario";
+import { getRecordingSettings } from "@/lib/recording";
 
 export default async function AdminTestBriefing({
   params,
@@ -29,7 +30,8 @@ export default async function AdminTestBriefing({
   const { data } = await adminClient().from("scenarios").select("current_version").eq("id", id).maybeSingle();
   if (!data) notFound();
   const version = (data as { current_version: number }).current_version;
-  const view = toLearnerView(await loadScenarioContent(id, version));
+  const [content, rec] = await Promise.all([loadScenarioContent(id, version), getRecordingSettings()]);
+  const view = toLearnerView(content);
   const initialMode: ConversationMode | undefined = sp.mode === "text" || sp.mode === "voice" ? sp.mode : undefined;
 
   return (
@@ -48,7 +50,7 @@ export default async function AdminTestBriefing({
           <BriefingCard view={view} />
         </Card>
         <Card className="h-fit">
-          <StartScenario scenarioId={id} allowedModes={["text", "voice"]} channel={view.channel} running preview view={view} initialMode={initialMode} />
+          <StartScenario scenarioId={id} allowedModes={["text", "voice"]} channel={view.channel} running preview view={view} initialMode={initialMode} recordVoice={rec.ok && rec.preview} learnerName={u.profile.name} />
         </Card>
       </div>
     </AppShell>

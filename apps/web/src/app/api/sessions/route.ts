@@ -9,6 +9,7 @@
 import { z } from "zod";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
+import { markRecordAudio, recordingOn } from "@/lib/recording";
 import { getCohort, getCohortScenarios, getEnrollment, loadScenarioContent } from "@/lib/domain";
 import { getLearnerProgress } from "@/lib/progress";
 
@@ -74,7 +75,10 @@ export async function POST(req: Request) {
       .select("id")
       .single();
     if (error) throw error;
-    return Response.json({ sessionId: (data as { id: string }).id, resumed: false });
+    const sessionId = (data as { id: string }).id;
+    // 쉬운 설명: 관리 화면의 '교육 차수 녹음' 스위치가 켜져 있으면 녹음 표시 (2026-12-28, 지금은 꺼짐)
+    if (await recordingOn("cohort", mode)) await markRecordAudio(sessionId);
+    return Response.json({ sessionId, resumed: false });
   } catch (e) {
     return apiError(e);
   }
