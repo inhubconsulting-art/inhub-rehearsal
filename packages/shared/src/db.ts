@@ -143,6 +143,19 @@ export interface SessionRow {
   resolved_at?: string | null;
   /** 연결·이관 기록 (마이그레이션 전에는 없음) */
   handoff?: SessionHandoff | null;
+  /** 리포트 전에 '내 멘트 고쳐 보기'를 거쳐야 하는지 (연습하기·관리자 테스트, 20261228010000 마이그레이션 전에는 없음) */
+  rewrite_required?: boolean;
+}
+
+/** 상담사가 '내 멘트 고쳐 보기'에서 고친 말 (원래 대화는 messages 에 그대로) */
+export interface SessionRewriteRow {
+  id: string;
+  session_id: string;
+  message_id: string;
+  seq: number;
+  original: string;
+  rewritten: string;
+  created_at: string;
 }
 
 export interface SessionHandoff {

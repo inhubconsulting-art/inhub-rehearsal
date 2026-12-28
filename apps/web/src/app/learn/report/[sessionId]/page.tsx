@@ -5,11 +5,13 @@
  * 리뷰 포인트: '같은 시나리오 다시 도전' 버튼이 실습 중일 때만 보이는지 확인하세요.
  *         리포트를 본 시간·스크롤(ReportTracker), 평가 동의 👍/👎·현실감 점수(ReportFeedback)를 기록합니다.
  *         기다리는 동안에는 '실제 고객과 얼마나 비슷했나요?'를 먼저 묻습니다.
+ *         (2026-12-28) 본인의 연습·테스트 상담인데 아직 '내 멘트 고쳐 보기'를 안 했으면 고쳐 보기 화면으로 먼저 보냅니다.
  * =====================
  */
 import { redirect } from "next/navigation";
 import { requirePageUser } from "@/lib/auth";
 import { loadReport } from "@/lib/report";
+import { needsRewrite } from "@/lib/rewrite";
 import { AppShell } from "@/components/AppShell";
 import { EmptyState, LinkButton, PageHeader } from "@/components/ui";
 import { ReportView } from "@/components/report/ReportView";
@@ -26,6 +28,7 @@ export default async function LearnerReport({ params }: { params: Promise<{ sess
   const r = await loadReport(u, sessionId).catch(() => null);
   if (!r) redirect("/learn");
   if (r.session.status === "active") redirect(`/learn/session/${sessionId}`);
+  if (r.session.user_id === u.id && (await needsRewrite(r.session, r.messages))) redirect(`/learn/review/${sessionId}`);
   // 쉬운 설명: 이미 답한 👍/👎·현실감 점수가 있으면 그 상태로 보여 줌 (표가 아직 없으면 빈 값)
   // 쉬운 설명: 개인 연습(이용권) 리포트면 '다시 연습'·'연습하기'로 연결
   const isPractice = r.cohort.client_name === "__practice__";

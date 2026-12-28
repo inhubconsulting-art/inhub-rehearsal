@@ -6,6 +6,8 @@
  * 리뷰 포인트: PRD 6.2 리포트 구성 7가지와 순서·문구가 맞는지 확인하세요. 수강생에게 점수까지 공개하기로 한 결정이 반영되어
  *         있습니다. 판도라가 채점한 결과('pandora' 칸이 있음)는 윗부분(점수·평가표·감정)을 PandoraSections 로 그리고,
  *         아래 칸(잘한 점 등)은 그대로 씁니다.
+ *         (2026-12-28) '내가 고친 말' 카드: 상담사가 리포트 전에 고친 말을 '원래 말 → 내가 고친 말 → 판도라(평가) 제안' 순서로
+ *         보여 줍니다. 제안은 평가가 같은 줄을 '개선할 점'으로 골랐을 때만 나옵니다.
  * =====================
  */
 import Link from "next/link";
@@ -171,6 +173,36 @@ export function ReportView({
           ))}
         </div>
       </Card>
+
+      {r.rewrites.length > 0 && (
+        <Card>
+          <CardTitle>내가 고친 말</CardTitle>
+          <p className="-mt-1 mb-3 text-sm text-slate-500">리포트를 보기 전에 직접 고쳐 본 문장이에요. {pd ? "판도라" : "평가"} 제안과 비교해 보세요.</p>
+          <div className="space-y-3">
+            {r.rewrites.map((w) => {
+              const tip = res.improvements.find((p) => p.messageSeq === w.seq);
+              return (
+                <div key={w.id} className="grid gap-1.5 rounded-lg border border-slate-200 px-4 py-3 text-sm">
+                  <div className="grid grid-cols-[6.5rem_1fr] gap-2">
+                    <span className="text-xs text-slate-500">원래 말 #{w.seq}</span>
+                    <span className="text-slate-600">{w.original}</span>
+                  </div>
+                  <div className="grid grid-cols-[6.5rem_1fr] gap-2">
+                    <span className="text-xs font-semibold text-emerald-700">내가 고친 말</span>
+                    <span className="font-medium text-emerald-800">{w.rewritten}</span>
+                  </div>
+                  {tip && (
+                    <div className="grid grid-cols-[6.5rem_1fr] gap-2">
+                      <span className="text-xs font-semibold text-brand-600">{pd ? "판도라 제안" : "평가 제안"}</span>
+                      <span className="text-brand-700">{tip.betterExample}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {(res.missedInfo ?? []).length > 0 && (
         <Card>

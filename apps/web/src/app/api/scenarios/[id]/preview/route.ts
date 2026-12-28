@@ -3,12 +3,14 @@
  * 무엇: 테스트 플레이. 관리자 전용 '미리보기' 교육 차수를 만들어 바로 대화를 시작합니다. 미리보기는 목록·통계에서 빠집니다.
  * 언제: 편집기의 '테스트 (텍스트/음성)'.
  * 리뷰 포인트: 테스트는 '저장된 현재 버전'으로 진행되므로, 고친 뒤에는 먼저 저장해야 합니다.
+ *         (2026-12-28) 테스트 상담도 끝나면 리포트 전에 '내 멘트 고쳐 보기'를 거칩니다.
  * =====================
  */
 import { z } from "zod";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { generateJoinCode, loadScenarioContent } from "@/lib/domain";
+import { markRewriteRequired } from "@/lib/rewrite";
 
 const Body = z.object({ mode: z.enum(["text", "voice"]).default("text") });
 
@@ -59,7 +61,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       .select("id")
       .single();
     if (e3) throw e3;
-    return Response.json({ sessionId: (sess as { id: string }).id });
+    const sessionId = (sess as { id: string }).id;
+    await markRewriteRequired(sessionId);
+    return Response.json({ sessionId });
   } catch (e) {
     return apiError(e);
   }
