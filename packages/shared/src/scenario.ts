@@ -128,6 +128,18 @@ export function turnDetectionFor(wait: WaitForLearner | undefined) {
   };
 }
 
+/**
+ * 쉬운 설명: 시나리오 '분야'. 시나리오 목록을 분야 → 고객사 → 부서 순서로 나눠 보여 줄 때 첫 단계입니다(2026-12-28).
+ *   cs = 고객 응대(AI가 고객 역할), leadership = 리더십(AI가 팀원 역할 — 지시문은 아직 준비 중이라 지금은 분류 이름만).
+ *   고객사·부서는 DB 표(clients, departments)에서 관리합니다.
+ */
+export const SCENARIO_CATEGORIES = ["cs", "leadership"] as const;
+export type ScenarioCategory = (typeof SCENARIO_CATEGORIES)[number];
+export const SCENARIO_CATEGORY_LABELS: Record<ScenarioCategory, string> = {
+  cs: "CS",
+  leadership: "리더십",
+};
+
 export const SCENARIO_TYPES = ["inquiry", "complaint", "retention", "procedure"] as const;
 export const SCENARIO_TYPE_LABELS: Record<(typeof SCENARIO_TYPES)[number], string> = {
   inquiry: "문의",

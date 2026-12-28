@@ -5,6 +5,7 @@
  *     양식과, 아래쪽 저장·테스트·복제·공개 버튼.
  * 언제: 관리자가 시나리오를 만들거나 고칠 때.
  * 리뷰 포인트: 운영 관리자가 코드 없이 시나리오를 만들 수 있을 만큼 항목 이름과 설명이 이해하기 쉬운지 확인하세요(PRD 5장).
+ *         (2026-12-28) 기본 정보에 분야·고객사·부서 드롭다운(ScenarioClassification)이 있고, 저장할 때 함께 보냅니다.
  * =====================
  */
 import { useState } from "react";
@@ -30,20 +31,31 @@ import {
   WAIT_FOR_LEARNER_LABELS,
   type WaitForLearner,
 } from "@inhub/shared";
+import type { ClientRow, DepartmentRow } from "@inhub/shared";
 import { Button, Card, CardTitle, ErrorText, Field, Input, Select, Textarea } from "@/components/ui";
+import { ScenarioClassification, type ClassificationValue } from "@/components/admin/ScenarioClassification";
 
 /** 시나리오 편집기 (PRD 5.1 템플릿, S-01 버전 저장, S-02 테스트 플레이) */
 export function ScenarioEditor({
   initial,
   scenarioId,
   status,
+  classification,
+  taxonomy,
 }: {
   initial: ScenarioContent;
   scenarioId?: string;
   status?: "draft" | "published" | "archived";
+  /** 분야·고객사·부서 (처음 값) */
+  classification?: ClassificationValue;
+  /** 고객사·부서 목록. ok=false 면 DB 업데이트 전이라 분류 칸을 숨김 */
+  taxonomy?: { ok: boolean; clients: ClientRow[]; departments: DepartmentRow[] };
 }) {
   const router = useRouter();
   const [c, setC] = useState<ScenarioContent>(initial);
+  const [cls, setCls] = useState<ClassificationValue>(classification ?? { category: "cs", clientId: null, departmentId: null });
+  const [clients, setClients] = useState<ClientRow[]>(taxonomy?.clients ?? []);
+  const [departments, setDepartments] = useState<DepartmentRow[]>(taxonomy?.departments ?? []);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,11 +102,12 @@ export function ScenarioEditor({
     const res = await fetch(scenarioId ? `/api/scenarios/${scenarioId}` : "/api/scenarios", {
       method: scenarioId ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cleaned()),
+      body: JSON.stringify(taxonomy?.ok ? { ...cleaned(), classification: cls } : cleaned()),
     });
     const json = await res.json();
     setBusy(false);
     if (!res.ok) return setError(json.error);
+    if (json.warning) setError(json.warning);
     if (!scenarioId) return router.push(`/admin/scenarios/${json.id}`);
     setSaved(`v${json.version} 으로 저장했습니다.`);
     router.refresh();
@@ -122,6 +135,16 @@ export function ScenarioEditor({
       <Card>
         <CardTitle>기본 정보</CardTitle>
         <div className="grid gap-4 md:grid-cols-2">
+          {taxonomy?.ok && (
+            <ScenarioClassification
+              value={cls}
+              onChange={setCls}
+              clients={clients}
+              departments={departments}
+              onAddClient={(x) => setClients((p) => [...p, x])}
+              onAddDepartment={(x) => setDepartments((p) => [...p, x])}
+            />
+          )}
           <Field label="제목">
             <Input value={c.title} onChange={(e) => set("title", e.target.value)} />
           </Field>

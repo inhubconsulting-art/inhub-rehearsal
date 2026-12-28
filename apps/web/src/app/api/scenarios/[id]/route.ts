@@ -3,12 +3,15 @@
  * 무엇: 시나리오 저장(항상 새 버전으로)과 공개·보관 상태 변경.
  * 언제: 편집기의 '새 버전으로 저장', '공개하기', '보관하기'.
  * 리뷰 포인트: 저장할 때 덮어쓰지 않고 새 버전을 쌓는다는 점이 핵심입니다(PRD S-01).
+ *         (2026-12-28) 분야·고객사·부서(classification)는 버전이 아니라 시나리오 줄에 바로 기록합니다(이름 바꾸기를 한 곳에서 하려고).
  * =====================
  */
 import { z } from "zod";
 import { ScenarioContentSchema } from "@inhub/shared";
 import { apiError, audit, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
+import { ClassificationSchema } from "@/lib/classification";
+import { saveClassification } from "@/lib/scenarioTree";
 
 /**
  * 시나리오 저장 = 새 버전 추가 (PRD S-01).
@@ -18,7 +21,8 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }
   try {
     const { id } = await ctx.params;
     const u = await requireApiUser(["admin"]);
-    const parsed = ScenarioContentSchema.safeParse(await req.json());
+    const raw = await req.json();
+    const parsed = ScenarioContentSchema.safeParse(raw);
     if (!parsed.success) {
       const i = parsed.error.issues[0];
       throw new HttpError(400, `입력값 오류: ${i.path.join(".")} — ${i.message}`);
@@ -34,8 +38,10 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }
       .from("scenarios")
       .update({ title: c.title, industry: c.industry, type: c.type, difficulty: c.difficulty, current_version: next })
       .eq("id", id);
+    const cls = ClassificationSchema.safeParse(raw?.classification);
+    const warning = cls.success ? await saveClassification(id, cls.data) : null;
     await audit(u.id, "scenario_update", id, { version: next });
-    return Response.json({ version: next });
+    return Response.json({ version: next, warning });
   } catch (e) {
     return apiError(e);
   }
