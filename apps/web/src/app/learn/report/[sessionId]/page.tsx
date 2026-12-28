@@ -21,6 +21,7 @@ import { fmtDateTime } from "@/lib/format";
 import { loadSessionFeedback } from "@/lib/events";
 import { ReportTracker } from "@/components/tracking/ReportTracker";
 import { RealismRating, ReportFeedback } from "@/components/report/ReportFeedback";
+import { RecordingPlayer } from "@/components/admin/RecordingPlayer";
 
 export default async function LearnerReport({ params }: { params: Promise<{ sessionId: string }> }) {
   const { sessionId } = await params;
@@ -57,6 +58,12 @@ export default async function LearnerReport({ params }: { params: Promise<{ sess
           </div>
         }
       />
+      {/* 쉬운 설명: (관리자만) 녹음이 켜진 상담이면 녹음 다시 듣기 (2026-12-28) */}
+      {u.profile.role === "admin" && r.session.record_audio && (
+        <div className="mb-5">
+          <RecordingPlayer sessionId={sessionId} />
+        </div>
+      )}
       {r.evaluation ? (
         <>
           <ReportView r={r} />

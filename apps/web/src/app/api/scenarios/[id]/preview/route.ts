@@ -11,6 +11,7 @@ import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { generateJoinCode, loadScenarioContent } from "@/lib/domain";
 import { markRewriteRequired } from "@/lib/rewrite";
+import { markRecordAudio, recordingOn } from "@/lib/recording";
 
 const Body = z.object({ mode: z.enum(["text", "voice"]).default("text") });
 
@@ -63,6 +64,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (e3) throw e3;
     const sessionId = (sess as { id: string }).id;
     await markRewriteRequired(sessionId);
+    // 쉬운 설명: 관리 화면 '관리자 테스트 녹음' 스위치(처음엔 켜짐)가 켜져 있고 음성 상담이면 녹음 (2026-12-28)
+    if (await recordingOn("preview", mode)) await markRecordAudio(sessionId);
     return Response.json({ sessionId });
   } catch (e) {
     return apiError(e);

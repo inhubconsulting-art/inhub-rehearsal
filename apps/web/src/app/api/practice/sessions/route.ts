@@ -12,6 +12,7 @@ import type { ProfileSnapshot } from "@inhub/shared";
 import { apiError, HttpError, requireApiUser } from "@/lib/auth";
 import { adminClient } from "@/lib/supabase/admin";
 import { markRewriteRequired } from "@/lib/rewrite";
+import { markRecordAudio, recordingOn } from "@/lib/recording";
 import { loadScenarioContent } from "@/lib/domain";
 import { requirePracticeCohortId } from "@/lib/practice";
 
@@ -88,6 +89,7 @@ export async function POST(req: Request) {
       const sessionId = (data as { id: string }).id;
       // 쉬운 설명: 끝나면 리포트 전에 '내 멘트 고쳐 보기'를 거치게 표시 (2026-12-28)
       await markRewriteRequired(sessionId);
+      if (await recordingOn("practice", mode)) await markRecordAudio(sessionId);
       await db.from("pass_ledger").update({ session_id: sessionId }).eq("id", ledgerId as number);
       return Response.json({ sessionId, resumed: false });
     } catch (err) {

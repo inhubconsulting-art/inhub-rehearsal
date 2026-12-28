@@ -11,6 +11,7 @@ import { loadReport } from "@/lib/report";
 import { AppShell } from "@/components/AppShell";
 import { Card, CardTitle, EmptyState, LinkButton, PageHeader } from "@/components/ui";
 import { ReportView } from "@/components/report/ReportView";
+import { RecordingPlayer } from "@/components/admin/RecordingPlayer";
 import { ReportWaiting } from "@/components/report/ReportWaiting";
 import { LiveTranscript } from "@/components/instructor/LiveTranscript";
 import { NoteForm } from "@/components/instructor/NoteForm";
@@ -49,7 +50,10 @@ export default async function InstructorSession({ params }: { params: Promise<{ 
         />
       ) : r.evaluation ? (
         <div className="grid gap-5 lg:grid-cols-[1fr_320px]">
-          <ReportView r={r} staffView notesEditor={{ userId: u.id, isAdmin: u.profile.role === "admin" }} />
+          <div className="space-y-5">
+            {u.profile.role === "admin" && r.session.record_audio && <RecordingPlayer sessionId={r.session.id} />}
+            <ReportView r={r} staffView notesEditor={{ userId: u.id, isAdmin: u.profile.role === "admin" }} />
+          </div>
           <Card className="no-print h-fit">
             <CardTitle>강사 코멘트·점수 보정</CardTitle>
             <NoteForm evaluationId={r.evaluation.id} currentScore={Number(r.evaluation.total_score)} />

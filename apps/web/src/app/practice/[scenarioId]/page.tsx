@@ -16,6 +16,7 @@ import { AppShell } from "@/components/AppShell";
 import { Card, PageHeader } from "@/components/ui";
 import { BriefingCard } from "@/components/learner/BriefingCard";
 import { StartScenario } from "@/components/learner/StartScenario";
+import { getRecordingSettings } from "@/lib/recording";
 
 export default async function PracticeBriefing({ params }: { params: Promise<{ scenarioId: string }> }) {
   const { scenarioId } = await params;
@@ -27,7 +28,7 @@ export default async function PracticeBriefing({ params }: { params: Promise<{ s
     .maybeSingle();
   const s = data as { current_version: number; status: string; practice_public: boolean } | null;
   if (!s || s.status !== "published" || !s.practice_public) notFound();
-  const [content, balance] = await Promise.all([loadScenarioContent(scenarioId, s.current_version), getPassBalance(u.id)]);
+  const [content, balance, rec] = await Promise.all([loadScenarioContent(scenarioId, s.current_version), getPassBalance(u.id), getRecordingSettings()]);
   const view = toLearnerView(content);
 
   return (
@@ -41,7 +42,7 @@ export default async function PracticeBriefing({ params }: { params: Promise<{ s
           <BriefingCard view={view} />
         </Card>
         <Card className="h-fit">
-          <StartScenario scenarioId={scenarioId} allowedModes={["text", "voice"]} channel={view.channel} running practice={{ balance }} view={view} />
+          <StartScenario scenarioId={scenarioId} allowedModes={["text", "voice"]} channel={view.channel} running practice={{ balance }} view={view} recordVoice={rec.ok && rec.practice} learnerName={u.profile.name} />
         </Card>
       </div>
     </AppShell>

@@ -34,7 +34,16 @@ type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
  * 확정된 발화는 서버(사이드밴드)가 DB에 저장하고 실시간 구독으로 화면에 들어온다.
  * 여기서는 말하는 중 표시, 실시간 자막(미확정), 음소거만 처리한다.
  */
-export function useVoiceCall(sessionId: string, enabled: boolean) {
+export function useVoiceCall(
+  sessionId: string,
+  enabled: boolean,
+  opts?: {
+    /** (2026-12-28) 녹음용: 내 마이크 소리와 AI 고객 소리가 준비되면 알려 줌 */
+    onAudio?(streams: { mic: MediaStream; remote: MediaStream }): void;
+  },
+) {
+  const onAudioRef = useRef(opts?.onAudio);
+  onAudioRef.current = opts?.onAudio;
   const [state, setState] = useState<CallState>("idle");
   const [error, setError] = useState<string | null>(null);
   /** 내 마이크를 꺼 둔 상태인지 (음소거) */
@@ -103,6 +112,7 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
           // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (짧은 맞장구면 무시하라고 안내에 있음)
           liveRef.current?.inject(INTERRUPTED_DIRECTIVE);
         },
+        onAudio: (st) => onAudioRef.current?.(st),
         onConnected: () => setState("connected"),
         onFailed: (msg) => {
           setState("failed");
@@ -202,6 +212,7 @@ export function useVoiceCall(sessionId: string, enabled: boolean) {
       }
       pc.ontrack = (e) => {
         if (audioRef.current) audioRef.current.srcObject = e.streams[0];
+        onAudioRef.current?.({ mic, remote: e.streams[0] });
       };
       mic.getTracks().forEach((t) => pc.addTrack(t, mic));
 

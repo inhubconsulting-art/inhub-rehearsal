@@ -31,6 +31,8 @@ export interface LiveHandlers {
   onInterrupted(): void;
   /** (GPT-Live) 상시 서버가 옆에 붙어 기록·피드백을 맡는지. true 면 브라우저는 음성·화면 자막만 맡음 */
   onServerRecording?(v: boolean): void;
+  /** (2026-12-28) 녹음용: 내 마이크 소리와 AI 고객 소리가 준비되면 알려 줌 (녹음이 켜진 상담에서만 씀) */
+  onAudio?(streams: { mic: MediaStream; remote: MediaStream }): void;
 }
 
 export interface LiveConnection {
@@ -53,6 +55,7 @@ export async function connectGptLive(sessionId: string, h: LiveHandlers): Promis
   audio.autoplay = true;
   pc.ontrack = (e) => {
     audio.srcObject = e.streams[0];
+    h.onAudio?.({ mic, remote: e.streams[0] });
   };
   mic.getTracks().forEach((t) => pc.addTrack(t, mic));
 
@@ -182,6 +185,9 @@ export async function connectGemini(
   const src = inCtx.createMediaStreamSource(mic);
   const tap = new AudioWorkletNode(inCtx, "mic-tap");
   src.connect(tap);
+  // 쉬운 설명: 녹음용으로 고객 목소리를 한 갈래 더 받아 둠 (재생과 똑같은 소리, 녹음이 켜진 상담에서만 씀)
+  const recordOut = outCtx.createMediaStreamDestination();
+  h.onAudio?.({ mic, remote: recordOut.stream });
 
   const ws = new WebSocket(cfg.url);
   const send = (o: unknown) => {
@@ -235,6 +241,7 @@ export async function connectGemini(
     const node = outCtx.createBufferSource();
     node.buffer = ab;
     node.connect(outCtx.destination);
+    node.connect(recordOut);
     const at = Math.max(playAt, outCtx.currentTime + 0.02);
     node.start(at);
     playAt = at + ab.duration;
