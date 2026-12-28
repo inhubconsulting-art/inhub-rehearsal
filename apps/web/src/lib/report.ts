@@ -14,11 +14,13 @@ import {
   type InstructorNoteRow,
   type MessageRow,
   type ScenarioContent,
+  type SessionRewriteRow,
   type SessionRow,
 } from "@inhub/shared";
 import { adminClient } from "@/lib/supabase/admin";
 import { getCohort, getCohortScenarios, getMessages, loadScenarioContent } from "@/lib/domain";
 import { HttpError, isStaff, type CurrentUser } from "@/lib/auth";
+import { getRewrites } from "@/lib/rewrite";
 
 export interface ReportData {
   session: SessionRow;
@@ -29,6 +31,8 @@ export interface ReportData {
   notes: (InstructorNoteRow & { author_name: string })[];
   learnerName: string;
   nextScenario: { id: string; title: string } | null;
+  /** '내 멘트 고쳐 보기'에서 고친 말 (없으면 빈 목록) */
+  rewrites: SessionRewriteRow[];
 }
 
 /** 리포트에 필요한 데이터 일괄 조회 (본인 또는 담당 강사·관리자만) */
@@ -42,11 +46,12 @@ export async function loadReport(u: CurrentUser, sessionId: string): Promise<Rep
     session.user_id === u.id || u.profile.role === "admin" || (isStaff(u) && cohort.instructor_id === u.id);
   if (!allowed) throw new HttpError(403, "볼 수 있는 권한이 없습니다.");
 
-  const [content, messages, evRes, profRes] = await Promise.all([
+  const [content, messages, evRes, profRes, rewrites] = await Promise.all([
     loadScenarioContent(session.scenario_id, session.scenario_version),
     getMessages(session.id),
     db.from("evaluations").select("*").eq("session_id", session.id).maybeSingle(),
     db.from("profiles").select("name").eq("id", session.user_id).maybeSingle(),
+    getRewrites(session.id),
   ]);
   const evaluation = (evRes.data as ReportData["evaluation"]) ?? null;
 
@@ -86,6 +91,7 @@ export async function loadReport(u: CurrentUser, sessionId: string): Promise<Rep
     notes,
     learnerName: (profRes.data as { name: string } | null)?.name ?? "",
     nextScenario,
+    rewrites,
   };
 }
 
