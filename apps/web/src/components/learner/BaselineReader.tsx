@@ -6,7 +6,8 @@
  *   목소리가 1.5초 이상 들려야 통과이고, 3문장을 다 통과해야 상담을 시작할 수 있습니다.
  * 언제: 녹음 스위치가 켜진 음성 상담의 브리핑 화면(지금은 관리자 테스트만). 꺼진 상담은 지금처럼 마이크 점검만 합니다.
  * 리뷰 포인트: 판도라가 이 목소리를 '평소 높이(기준 0)'로 삼아 응대 중 목소리가 한 톤 높은지·단조로운지를 봅니다.
- *   그래서 응대 말투가 아니라 친구에게 말하듯 편하게 읽어 달라고 안내합니다. 통화와 같은 마이크 설정으로 녹음합니다.
+ *   그래서 화면에는 '마이크 점검'·'편안한 톤으로 읽어 주세요'라고만 안내합니다(평가에 쓴다고 하면 목소리를 꾸미게 돼서, 2026-12-28 사용자 결정).
+ *   통화와 같은 마이크 설정으로 녹음합니다.
  * =====================
  */
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -113,11 +114,11 @@ export function BaselineReader({ name, onDone }: { name: string; onDone: (r: Bas
   return (
     <div className="space-y-3 rounded-lg border border-slate-200 p-3 text-sm">
       <div className="flex items-center justify-between">
-        <span className="font-medium">평소 목소리 3문장 읽기</span>
+        <span className="font-medium">마이크 점검</span>
         <span className={clsx("text-xs", doneCount === 3 ? "text-emerald-600" : "text-slate-500")}>{doneCount}/3</span>
       </div>
       <p className="text-xs text-slate-500">
-        응대 말투가 아니라 <b>친구에게 말하듯 편하게</b> 읽어 주세요. 평소 목소리와 응대 목소리를 비교하는 데 써요(마이크 점검도 함께 돼요).
+        편안한 톤으로 읽어 주세요.
       </p>
       <ol className="space-y-2">
         {sentences.map((text, i) => {
