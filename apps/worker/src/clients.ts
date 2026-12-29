@@ -12,7 +12,7 @@ import {
   buildClassifierPrompt,
   checkBehaviors,
   clampEmotion,
-  CustomerStateSchema,
+  customerStateSchemaFor,
   fallbackCustomerState,
   INTERRUPT_MARK,
   ScenarioContentSchema,
@@ -104,7 +104,7 @@ export async function classifyCustomerState(
     model: env.classifierModel,
     ...(env.reasoningEffort ? { reasoning: { effort: env.reasoningEffort } } : {}),
     input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion, opts),
-    text: { format: zodTextFormat(CustomerStateSchema, "customer_state") },
+    text: { format: zodTextFormat(customerStateSchemaFor(content.domain), "customer_state") },
   });
   const p = res.output_parsed;
   return {

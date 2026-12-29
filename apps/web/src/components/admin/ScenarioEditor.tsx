@@ -7,6 +7,9 @@
  * 리뷰 포인트: 운영 관리자가 코드 없이 시나리오를 만들 수 있을 만큼 항목 이름과 설명이 이해하기 쉬운지 확인하세요(PRD 5장).
  *         (2026-12-28) 기본 정보에 분야·고객사·부서 드롭다운(ScenarioClassification)이 있고, 저장할 때 함께 보냅니다.
  *         '테스트' 버튼은 수강생과 같은 브리핑 화면(/admin/scenarios/[id]/test)으로 갑니다.
+ *         (2026-12-29) 분야가 '리더십'이면 칸 이름이 구성원·면담 말로 바뀌고(고객→구성원, 감정→마음 열림),
+ *         CS 전용 칸(연결·이관, 화나서 끊는 조건, 인내심, 평가 루브릭)은 숨깁니다. 리더십은 판도라가 엑셀 평가표로 채점합니다.
+ *         저장할 때 분야를 시나리오 내용(domain)에도 넣어서 AI 지시문이 분야에 맞게 갈라집니다.
  * =====================
  */
 import { useState } from "react";
@@ -16,13 +19,13 @@ import {
   COMPETENCY_LABELS,
   DIFFICULTIES,
   DIFFICULTY_LABELS,
-  EMOTION_LABELS,
+  emotionLabelsFor,
   INDUSTRIES,
   INDUSTRY_LABELS,
   REPLY_TIMINGS,
   REPLY_TIMING_LABELS,
   type ReplyTiming,
-  SCENARIO_TYPES,
+  scenarioTypesFor,
   speechProviderFor,
   SCENARIO_TYPE_LABELS,
   type ScenarioContent,
@@ -61,6 +64,46 @@ export function ScenarioEditor({
   const [saved, setSaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // 쉬운 설명: 분야(CS/리더십). 분류 칸이 있으면 그 선택을, 없으면 시나리오에 저장된 값을 따릅니다.
+  const domain = taxonomy?.ok ? cls.category : c.domain;
+  const lead = domain === "leadership";
+  /** 칸 이름 (분야별) */
+  const L = lead
+    ? {
+        emotionShow: "수강생 화면에 구성원 마음 상태 표시",
+        goal: "면담 목표 (리더가 이번 면담에서 할 일)",
+        profile: "구성원 프로필 (리더가 아는 정보)",
+        factsHint: "확인된 정보·참고 사항은 리더(수강생)만 봅니다. AI 구성원은 이 내용을 모릅니다.",
+        persona: "AI 구성원 페르소나 (수강생 비공개)",
+        startEmotion: "시작 마음 상태",
+        hidden: "속마음 (리더가 잘 묻거나 마음을 알아주면 드러냄)",
+        opening: "첫마디 (리더가 부르면 하는 말)",
+        knowledge: "구성원이 아는 사실·고민·생각해 둔 방법 (한 줄에 하나)",
+        speech: "AI 구성원의 말과 목소리를 만드는 모델입니다. 상위 모델은 연기가 나을 수 있지만 비용이 더 듭니다.",
+        reply: "AI 구성원 대답 방식 (음성 · 시험 중)",
+        escalate: "마음이 닫히는 경우",
+        calm: "마음이 열리는 경우",
+        resolve: "면담이 잘 마무리되는 조건 (예: 첫 행동과 기한을 합의)",
+        resolveWarn: "비어 있으면 판단 AI가 언제 합의가 끝났는지 판단하기 어려워요. 예) '첫 행동과 기한, 다음 점검일을 합의하면 마무리'",
+      }
+    : {
+        emotionShow: "수강생 화면에 고객 감정 표시",
+        goal: "응대 목표",
+        profile: "고객 프로필 (수강생이 아는 정보)",
+        factsHint: "확인된 정보·참고 정책은 수강생만 봅니다. AI 고객은 이 내용을 모르므로, 수강생이 빠뜨리거나 틀리게 안내해도 되묻지 않습니다(평가에서 감점).",
+        persona: "AI 고객 페르소나 (수강생 비공개)",
+        startEmotion: "시작 감정",
+        hidden: "숨은 동기 (잘 물어보면 드러냄)",
+        opening: "첫 용건 (고객의 첫마디)",
+        knowledge: "고객이 아는 사실 (한 줄에 하나)",
+        speech: "AI 고객의 말과 목소리를 만드는 모델입니다. 상위 모델은 연기가 나을 수 있지만 비용이 더 듭니다.",
+        reply: "AI 고객 대답 방식 (음성 · 시험 중)",
+        escalate: "감정이 올라가는 경우",
+        calm: "감정이 누그러지는 경우",
+        resolve: "만족하고 마무리하는 조건",
+        resolveWarn: "",
+      };
+
   const set = <K extends keyof ScenarioContent>(k: K, v: ScenarioContent[K]) => setC((p) => ({ ...p, [k]: v }));
   const setB = <K extends keyof ScenarioContent["briefing"]>(k: K, v: ScenarioContent["briefing"][K]) =>
     setC((p) => ({ ...p, briefing: { ...p.briefing, [k]: v } }));
@@ -73,6 +116,9 @@ export function ScenarioEditor({
     const nonEmpty = (a: string[]) => a.map((s) => s.trim()).filter(Boolean);
     return {
       ...c,
+      domain,
+      // 쉬운 설명: 리더십은 '원온원 코칭' 유형만, CS 는 CS 유형만 (분야를 바꿨을 때 맞춰 줌)
+      type: lead ? "coaching" : c.type === "coaching" ? "complaint" : c.type,
       briefing: {
         ...c.briefing,
         facts: nonEmpty(c.briefing.facts),
@@ -160,8 +206,8 @@ export function ScenarioEditor({
               </Select>
             </Field>
             <Field label="유형">
-              <Select value={c.type} onChange={(e) => set("type", e.target.value as ScenarioContent["type"])}>
-                {SCENARIO_TYPES.map((x) => (
+              <Select value={lead ? "coaching" : c.type} onChange={(e) => set("type", e.target.value as ScenarioContent["type"])}>
+                {scenarioTypesFor(domain).map((x) => (
                   <option key={x} value={x}>
                     {SCENARIO_TYPE_LABELS[x]}
                   </option>
@@ -194,7 +240,7 @@ export function ScenarioEditor({
           </div>
           <label className="flex items-center gap-2 pt-6 text-sm">
             <input type="checkbox" checked={c.showEmotionToLearner} onChange={(e) => set("showEmotionToLearner", e.target.checked)} />
-            수강생 화면에 고객 감정 표시
+            {L.emotionShow}
           </label>
         </div>
       </Card>
@@ -205,29 +251,29 @@ export function ScenarioEditor({
           <Field label="상황 설명">
             <Textarea value={c.briefing.summary} onChange={(e) => setB("summary", e.target.value)} rows={3} />
           </Field>
-          <Field label="응대 목표">
+          <Field label={L.goal}>
             <Textarea value={c.briefing.learnerGoal} onChange={(e) => setB("learnerGoal", e.target.value)} rows={2} />
           </Field>
-          <Field label="고객 프로필 (수강생이 아는 정보)">
+          <Field label={L.profile}>
             <Input value={c.briefing.customerProfile} onChange={(e) => setB("customerProfile", e.target.value)} />
           </Field>
           <div className="grid gap-4 md:grid-cols-2">
             <Lines label="확인된 정보 (한 줄에 하나)" value={c.briefing.facts} onChange={(v) => setB("facts", v)} />
             <Lines label="참고 정책 (한 줄에 하나)" value={c.briefing.policies} onChange={(v) => setB("policies", v)} />
           </div>
-          <Lines
-            label="연결·이관할 수 있는 곳 (한 줄에 하나, 예: 간호사 상담실 / 담당 부서 회신 예약)"
-            value={c.briefing.handoffTargets ?? []}
-            onChange={(v) => setB("handoffTargets", v)}
-          />
-          <p className="text-xs text-slate-500">
-            확인된 정보·참고 정책은 수강생만 봅니다. AI 고객은 이 내용을 모르므로, 수강생이 빠뜨리거나 틀리게 안내해도 되묻지 않습니다(평가에서 감점).
-          </p>
+          {!lead && (
+            <Lines
+              label="연결·이관할 수 있는 곳 (한 줄에 하나, 예: 간호사 상담실 / 담당 부서 회신 예약)"
+              value={c.briefing.handoffTargets ?? []}
+              onChange={(v) => setB("handoffTargets", v)}
+            />
+          )}
+          <p className="text-xs text-slate-500">{L.factsHint}</p>
         </div>
       </Card>
 
       <Card>
-        <CardTitle>AI 고객 페르소나 (수강생 비공개)</CardTitle>
+        <CardTitle>{L.persona}</CardTitle>
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="이름">
             <Input value={c.persona.name} onChange={(e) => setP("name", e.target.value)} />
@@ -241,26 +287,28 @@ export function ScenarioEditor({
           <Field label="말투">
             <Textarea value={c.persona.speechStyle} onChange={(e) => setP("speechStyle", e.target.value)} rows={2} />
           </Field>
-          <Field label="시작 감정">
+          <Field label={L.startEmotion}>
             <Select value={c.persona.initialEmotion} onChange={(e) => setP("initialEmotion", Number(e.target.value))}>
-              {EMOTION_LABELS.map((l, i) => (
+              {emotionLabelsFor(domain).map((l, i) => (
                 <option key={i} value={i}>
                   {i} · {l}
                 </option>
               ))}
             </Select>
           </Field>
-          <Field label="인내심 (1 참을성 없음 ~ 5 매우 너그러움)">
-            <Input type="number" min={1} max={5} value={c.persona.patience} onChange={(e) => setP("patience", Number(e.target.value))} />
-          </Field>
-          <Field label="숨은 동기 (잘 물어보면 드러냄)">
+          {!lead && (
+            <Field label="인내심 (1 참을성 없음 ~ 5 매우 너그러움)">
+              <Input type="number" min={1} max={5} value={c.persona.patience} onChange={(e) => setP("patience", Number(e.target.value))} />
+            </Field>
+          )}
+          <Field label={L.hidden}>
             <Textarea value={c.persona.hiddenMotive} onChange={(e) => setP("hiddenMotive", e.target.value)} rows={2} />
           </Field>
-          <Field label="첫 용건 (고객의 첫마디)">
+          <Field label={L.opening}>
             <Textarea value={c.persona.openingLine} onChange={(e) => setP("openingLine", e.target.value)} rows={2} />
           </Field>
-          <Lines label="고객이 아는 사실 (한 줄에 하나)" value={c.customerKnowledge} onChange={(v) => set("customerKnowledge", v)} />
-          <Field label="발화 모델 (음성 모드)" hint="AI 고객의 말과 목소리를 만드는 모델입니다. 상위 모델은 연기가 나을 수 있지만 비용이 더 듭니다.">
+          <Lines label={L.knowledge} value={c.customerKnowledge} onChange={(v) => set("customerKnowledge", v)} />
+          <Field label="발화 모델 (음성 모드)" hint={L.speech}>
             <Select
               value={c.voice.model ?? ""}
               onChange={(e) => {
@@ -303,7 +351,7 @@ export function ScenarioEditor({
           </Field>
           {/* 쉬운 설명: 시험 기능(2026-12-24). '판단 후 대답'은 OpenAI 실시간 발화 모델에서만 동작합니다. */}
           <Field
-            label="AI 고객 대답 방식 (음성 · 시험 중)"
+            label={L.reply}
             hint={
               speechProviderFor(c.voice.model) === "openai"
                 ? "'판단 후 대답'은 상담원 말을 먼저 판단하고 그 감정으로 대답합니다. 더 정확하지만 대답 전에 1~3초 멈춥니다."
@@ -327,21 +375,37 @@ export function ScenarioEditor({
       <Card>
         <CardTitle>대화 전개 규칙</CardTitle>
         <div className="grid gap-4 md:grid-cols-2">
-          <Lines label="감정이 올라가는 경우" value={c.dynamics.escalateWhen} onChange={(v) => setD("escalateWhen", v)} />
-          <Lines label="감정이 누그러지는 경우" value={c.dynamics.calmWhen} onChange={(v) => setD("calmWhen", v)} />
+          <Lines label={L.escalate} value={c.dynamics.escalateWhen} onChange={(v) => setD("escalateWhen", v)} />
+          <Lines label={L.calm} value={c.dynamics.calmWhen} onChange={(v) => setD("calmWhen", v)} />
           <div>
-            <Lines label="만족하고 마무리하는 조건" value={c.dynamics.resolveWhen} onChange={(v) => setD("resolveWhen", v)} />
+            <Lines label={L.resolve} value={c.dynamics.resolveWhen} onChange={(v) => setD("resolveWhen", v)} />
             {c.dynamics.resolveWhen.every((s) => !s.trim()) && (
               <p className="mt-1 text-xs text-amber-700">
-                ⚠ 비어 있으면 AI 고객이 언제 만족하고 끝낼지 판단하기 어려워 대화가 길어질 수 있어요. 고객 입장의 용건(예: &lsquo;변경 일정과 준비
-                사항을 들으면 만족&rsquo;)을 적어 주세요.
+                {lead ? (
+                  <>⚠ {L.resolveWarn}</>
+                ) : (
+                  <>
+                    ⚠ 비어 있으면 AI 고객이 언제 만족하고 끝낼지 판단하기 어려워 대화가 길어질 수 있어요. 고객 입장의 용건(예: &lsquo;변경 일정과 준비
+                    사항을 들으면 만족&rsquo;)을 적어 주세요.
+                  </>
+                )}
               </p>
             )}
           </div>
-          <Lines label="화가 나서 끊는 조건" value={c.dynamics.hangupWhen} onChange={(v) => setD("hangupWhen", v)} />
+          {!lead && <Lines label="화가 나서 끊는 조건" value={c.dynamics.hangupWhen} onChange={(v) => setD("hangupWhen", v)} />}
         </div>
       </Card>
 
+      {lead && (
+        <Card>
+          <CardTitle>평가</CardTitle>
+          <p className="text-sm text-slate-600">
+            리더십 시나리오는 판도라가 리더십 엑셀 평가표(원온원 코칭 6영역 · 20항목)로 채점해요. 여기서 평가 항목을 따로 적지 않아도 됩니다.
+          </p>
+        </Card>
+      )}
+
+      {!lead && (
       <Card>
         <CardTitle
           right={
@@ -417,6 +481,7 @@ export function ScenarioEditor({
           </Field>
         </div>
       </Card>
+      )}
 
       <Card>
         <CardTitle

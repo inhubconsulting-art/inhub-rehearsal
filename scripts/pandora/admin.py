@@ -17,6 +17,9 @@
 #   - 삭제는 완전히 지우지 않고 pandora-local/backups/삭제됨/ 으로 옮깁니다(되살리려면 그 폴더에서 clients/ 로 다시 옮기면 됨).
 #     지금 '채점할 고객사'인 고객사는 삭제를 막습니다.
 #   - 나중에 웹 관리자(DB)로 옮기면 이 페이지는 없어지고, 설정 모양(칸 이름)은 그대로 DB 표로 갑니다.
+#   - (2026-12-29) 리더십(원온원 코칭) 평가표 엑셀도 올릴 수 있습니다. '원온원 평가표' 시트가 있으면 리더십 엑셀로 보고
+#     leadership/coaching_rubric.py 로 검사합니다. ① 설정의 '리더십 채점 고객사'로 고른 엑셀은 리더십 시나리오 상담 채점에 쓰고,
+#     '채점할 고객사'(CS)로는 고를 수 없습니다.
 # =====================
 from __future__ import annotations
 
@@ -36,6 +39,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate as ev  # noqa: E402  (설정 읽기/쓰기·경로를 채점 도구와 함께 씀)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "leadership"))
+import coaching_rubric as cr  # noqa: E402  (리더십 평가표 엑셀 검사, 2026-12-29)
+
+
+def is_coaching(name: str) -> bool:
+    """이 고객사 엑셀이 리더십(원온원 코칭) 평가표인지."""
+    return ev.has_excel(name) and cr.is_coaching_workbook(ev.client_xlsx(name))
+
+
+def check_any_excel(path: Path) -> dict:
+    """엑셀 검사: 리더십 엑셀이면 리더십 검사, 아니면 CS 검사(예전 그대로)."""
+    return cr.load_coaching_rubric(path) if cr.is_coaching_workbook(path) else ev.xr.load_excel_rubric(path)
 
 HOST, PORT = "127.0.0.1", 8765
 REPORTS_DIR = ev.LOCAL / "reports"
@@ -125,7 +141,7 @@ def stop_watcher() -> None:
 def client_rows() -> list[dict]:
     """고객사 목록 + 엑셀·초안이 있는지 (목록 표시용)."""
     return [
-        {"name": c, "excel": ev.has_excel(c), "draft": (ev.CLIENTS_DIR / c / ev.DRAFT_XLSX).exists()}
+        {"name": c, "excel": ev.has_excel(c), "coaching": is_coaching(c), "draft": (ev.CLIENTS_DIR / c / ev.DRAFT_XLSX).exists()}
         for c in ev.list_clients()
     ]
 
@@ -142,8 +158,9 @@ def backup_file(path: Path, label: str) -> Path | None:
 
 def excel_check(path: Path) -> dict:
     """엑셀 평가표 검사 결과 (관리 페이지 표시용): 항목·가감점·잠정 점수·문제·AI에게 보내는 글."""
-    x = ev.xr.load_excel_rubric(path)
+    x = check_any_excel(path)
     return {
+        "coaching": x.get("format") == "coaching",
         "items": [{"name": n, "levels": lv} for n, lv in x.get("allItems", [])],
         "adjustments": x.get("adjustments", []),
         "provisional": x.get("provisional", {}),
@@ -249,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
                     "draft": draft.exists(),
                     "checked": "평가표" if ev.has_excel(name) else ("초안" if path else None),
                     "check": excel_check(path) if path else None,
-                    "isDefault": settings["defaultClient"] == name,
+                    "isDefault": settings["defaultClient"] == name or settings.get("leadershipClient") == name,
                 }
             )
         if u.path == "/api/client-xlsx":
@@ -295,6 +312,11 @@ class Handler(BaseHTTPRequestHandler):
             client = str(body.get("defaultClient", "")).strip()
             if not ev.has_excel(client):
                 return self.send_json({"error": "채점할 고객사를 골라 주세요(평가표 엑셀이 있는 고객사만 고를 수 있어요)."}, 400)
+            if is_coaching(client):
+                return self.send_json({"error": "리더십 평가표는 '채점할 고객사'(CS)로 고를 수 없어요. '리더십 채점 고객사'에서 골라 주세요."}, 400)
+            lead_client = str(body.get("leadershipClient", "")).strip()
+            if lead_client and not is_coaching(lead_client):
+                return self.send_json({"error": "리더십 채점 고객사는 리더십(원온원 코칭) 평가표 엑셀이 있는 고객사만 고를 수 있어요."}, 400)
             reasoning = str(body.get("evalReasoning", "")).strip()
             if reasoning not in ("", "none", "low", "medium", "high"):
                 return self.send_json({"error": "생각 깊이는 기본·none·low·medium·high 중에서 골라 주세요."}, 400)
@@ -302,6 +324,7 @@ class Handler(BaseHTTPRequestHandler):
                 evalModel=model,
                 emotionModels=emo_keys,
                 defaultClient=client,
+                leadershipClient=lead_client,
                 pseudonymize=bool(body.get("pseudonymize", True)),
                 evalReasoning=reasoning,
             )
@@ -322,7 +345,7 @@ class Handler(BaseHTTPRequestHandler):
             tmp = BACKUP_DIR / f"_upload-{datetime.now():%Y%m%d-%H%M%S}.xlsx"
             tmp.write_bytes(data)
             try:
-                chk = ev.xr.load_excel_rubric(tmp)
+                chk = check_any_excel(tmp)
                 if chk["errors"]:
                     return self.send_json({"error": "엑셀 평가표를 확인해 주세요: " + " / ".join(chk["errors"])}, 400)
                 existed = ev.has_excel(name)
@@ -350,7 +373,7 @@ class Handler(BaseHTTPRequestHandler):
             if name not in ev.list_clients():
                 return self.send_json({"error": "없는 고객사입니다."}, 404)
             settings = ev.load_settings()
-            if settings["defaultClient"] == name:
+            if settings["defaultClient"] == name or settings.get("leadershipClient") == name:
                 return self.send_json({"error": "지금 채점할 고객사라서 지울 수 없어요. ① 설정에서 채점할 고객사를 먼저 바꿔 주세요."}, 400)
             dest = move_to_trash(ev.CLIENTS_DIR / name, f"고객사-{name}")
             return self.send_json({"ok": True, "clients": client_rows(), "movedTo": str(dest.relative_to(ev.LOCAL))})
@@ -524,6 +547,7 @@ details.help .step { font-weight:600; }
   </label>
   <label class="row">감정 분석 <span class="checks" id="emoChecks"></span></label>
   <label class="row">채점할 고객사 <span><select id="defaultClient"></select> <span class="muted">이 고객사의 평가표 엑셀로 채점해요 (정식 엑셀이 있는 고객사만 보여요)</span></span></label>
+  <label class="row">리더십 채점 고객사 <span><select id="leadershipClient"></select> <span class="muted">리더십(원온원 코칭) 시나리오 상담은 이 고객사의 리더십 평가표로 채점해요</span></span></label>
   <label class="row">생각 깊이 <span><select id="evalReasoning"><option value="">모델 기본값</option><option value="none">none</option><option value="low">low (추천)</option><option value="medium">medium</option><option value="high">high</option></select>
     <span class="muted">높일수록 점수가 덜 흔들리지만 느리고 비싸요 (12/22 시험: low 약 20초·흔들림 8점, high 약 2분 20초·3점)</span></span></label>
   <label class="row">가명처리 <span><label class="switch"><input type="checkbox" id="pseudonymize"> 채점 AI에 보내기 전에 이름·번호 등을 가리기</label> <span class="muted">(시험 단계 · '금식' 같은 말을 이름으로 착각할 수 있어요)</span></span></label>
@@ -589,13 +613,15 @@ function renderClients() {
   for (const c of state.clients) {
     const b = document.createElement('button'); b.textContent = (c.excel ? '📊 ' : '📝 ') + c.name; if (c.name === currentClient) b.className = 'on';
     const sub = document.createElement('div'); sub.className = 'muted';
-    sub.textContent = c.excel ? '평가표 엑셀' : (c.draft ? '초안만 (채점에 안 씀)' : '엑셀 없음');
-    if (c.name === state.settings.defaultClient) sub.textContent += ' · 채점 중';
+    sub.textContent = c.excel ? (c.coaching ? '리더십 평가표 엑셀' : '평가표 엑셀') : (c.draft ? '초안만 (채점에 안 씀)' : '엑셀 없음');
+    if (c.name === state.settings.defaultClient || c.name === state.settings.leadershipClient) sub.textContent += ' · 채점 중';
     b.appendChild(sub); b.onclick = () => openClient(c.name); box.appendChild(b);
   }
-  const names = state.clients.map((c) => c.name), withExcel = state.clients.filter((c) => c.excel).map((c) => c.name);
-  // 쉬운 설명: 채점할 고객사·채점 실행 고객사는 정식 엑셀이 있는 고객사 중에서만 고름 (초안만 있는 고객사는 안 보임)
+  const names = state.clients.map((c) => c.name), withExcel = state.clients.filter((c) => c.excel && !c.coaching).map((c) => c.name);
+  const coachingExcel = state.clients.filter((c) => c.excel && c.coaching).map((c) => c.name);
+  // 쉬운 설명: 채점할 고객사·채점 실행 고객사는 정식 CS 엑셀이 있는 고객사 중에서만 고름 (초안만 있는 고객사, 리더십 엑셀은 안 보임)
   fillSelect($('defaultClient'), withExcel, state.settings.defaultClient);
+  fillSelect($('leadershipClient'), coachingExcel, state.settings.leadershipClient, '(없음)');
   fillSelect($('runClient'), withExcel, withExcel.includes($('runClient').value) ? $('runClient').value : state.settings.defaultClient);
   showRunRubric();
 }
@@ -693,7 +719,7 @@ async function deleteClient() {
 async function saveSettings() {
   try {
     const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
-    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, pseudonymize: $('pseudonymize').checked, evalReasoning: $('evalReasoning').value });
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, leadershipClient: $('leadershipClient').value, pseudonymize: $('pseudonymize').checked, evalReasoning: $('evalReasoning').value });
     state.settings = r.settings; flash('setMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('setMsg', e.message, false); }
 }

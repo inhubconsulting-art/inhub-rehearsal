@@ -5,6 +5,8 @@
  * 언제: 리포트 화면이 판도라 결과를 그릴 때. (판도라 쪽 코드: scripts/pandora/evaluate.py 의 web_result)
  * 리뷰 포인트: 판도라 결과는 기존 칸(oneLineSummary, goodPoints 등)도 함께 채워 저장하므로, 기존 화면은 그대로 동작합니다.
  *         'pandora' 칸이 없으면 기존 채점 결과입니다.
+ *         (2026-12-29) format 이 'coaching' 이면 리더십(원온원 코칭) 평가표 결과입니다(scripts/pandora/leadership/evaluate_coaching.py).
+ *         항목마다 행동 A~D 충족 여부, 6개 영역 환산 점수(areas)가 더 있고, 화면은 components/leadership/CoachingReport.tsx 가 그립니다.
  * =====================
  */
 
@@ -27,6 +29,26 @@ export interface PandoraItem {
   computed?: boolean;
   reason: string;
   evidenceSeqs: number[];
+  /** (리더십) 영역 이름 */
+  area?: string;
+  /** (리더십) 보류: 전사문만으로 판단할 수 없어 평가자 확인이 필요한 항목 */
+  pending?: boolean;
+  /** (리더십) 행동 A~D 충족 여부 */
+  behaviors?: { code: string; name: string; met: boolean; evidenceSeqs: number[] }[];
+}
+
+/** (리더십) 영역 하나의 점수: 원점수 합 ÷ (평가 완료 항목 수 × 4) × 배점 */
+export interface PandoraArea {
+  name: string;
+  weight: number;
+  /** 충족한 행동 수 */
+  raw: number;
+  /** 평가 완료 항목 수 */
+  done: number;
+  /** 평가 완료 항목 수 × 4 */
+  max: number;
+  /** 환산 점수 (소수 둘째 자리) */
+  score: number;
 }
 
 /** (엑셀 평가표) 가점·감점 한 줄 */
@@ -94,7 +116,15 @@ export interface PandoraBlock {
   meta: { model?: string; client?: string | null; rubric?: string; seconds?: number; voice?: boolean };
   warnings: string[];
   /** 'excel' 이면 엑셀 평가표 결과(version 2): 기본 100점 + 가감점, 아래 칸이 있음. 없으면 md 평가표(100점 환산) */
-  format?: "excel";
+  format?: "excel" | "coaching";
+  /** (리더십) 6개 영역 점수 */
+  areas?: PandoraArea[];
+  /** (리더십) 반올림 전 총점 */
+  totalExact?: number;
+  /** (리더십) 보복 암시·인격 비난 등 사람 검토가 필요한지 */
+  humanReview?: { needed: boolean; reason: string };
+  /** (리더십) 다음 면담 실천 행동 */
+  nextActions?: string[];
   baseScore?: number;
   adjustTotal?: number;
   adjustments?: PandoraAdjustment[];

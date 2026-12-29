@@ -15,11 +15,12 @@
  *         있습니다. 서버 판단으로 대화가 끝나면(고객이 끊음 등) 이유 안내 카드를 3.5초 보여 준 뒤 리포트로 이동합니다.
  *         음성은 고객의 마지막 말(예: "끊겠습니다")이 아직 나오는 중이면 다 들릴 때까지(최대 12초 더) 기다렸다 이동합니다.
  *         말풍선·종료 소식은 실시간 알림으로 받고, 알림이 안 올 때를 대비해 5초마다 DB를 직접 확인합니다(안전망).
+ *         (2026-12-29) 리더십(원온원 코칭) 시나리오는 화면 말이 리더·구성원·면담으로 바뀌고(roleTerms), 연결·이관 버튼이 없습니다.
  * =====================
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import type { ConversationMode, LearnerScenarioView } from "@inhub/shared";
+import { roleTerms, type ConversationMode, type LearnerScenarioView, type RoleTerms } from "@inhub/shared";
 import { browserClient } from "@/lib/supabase/client";
 import { Button, ErrorText, Textarea } from "@/components/ui";
 import { EmotionMeter } from "@/components/EmotionMeter";
@@ -49,6 +50,9 @@ export function Conversation(props: {
   recordAudio?: boolean;
 }) {
   const { sessionId, view } = props;
+  // 쉬운 설명: 화면 말(상담원·고객·통화 / 리더·구성원·면담). 리더십이면 연결·이관이 없습니다.
+  const T = roleTerms(view.domain);
+  const lead = view.domain === "leadership";
   const router = useRouter();
   const [mode, setMode] = useState<ConversationMode>(props.mode);
   const [lines, setLines] = useState<ChatLine[]>(props.initialMessages);
@@ -105,7 +109,7 @@ export function Conversation(props: {
       }
       noticeShownRef.current = true;
       setEnding(true);
-      setEndNotice(endNoticeText(reason, lastEmotion));
+      setEndNotice(endNoticeText(reason, lastEmotion, view.domain));
       // 쉬운 설명: 3.5초 안내 뒤, 음성 고객이 아직 말하는 중이면 그 말이 끝날 때까지(최대 12초 더) 기다렸다 리포트로 갑니다.
       const giveUpAt = Date.now() + 3500 + 12000;
       const tryGo = () => (customerSpeakingRef.current && Date.now() < giveUpAt ? setTimeout(tryGo, 300) : goReport());
@@ -267,7 +271,7 @@ export function Conversation(props: {
   }
 
   // ───── 음성 모드 ─────
-  const voice = useVoiceCall(sessionId, mode === "voice", { onAudio: recorder.attach });
+  const voice = useVoiceCall(sessionId, mode === "voice", { onAudio: recorder.attach, domain: view.domain });
   useEffect(() => {
     customerSpeakingRef.current = voice.customerSpeaking;
   }, [voice.customerSpeaking]);
@@ -302,7 +306,7 @@ export function Conversation(props: {
         <div className="min-w-0">
           <div className="truncate font-semibold">{view.title}</div>
           <div className="text-xs text-slate-500">
-            고객 {view.persona.name} · {mode === "voice" ? "음성 통화" : "텍스트 채팅"}
+            {T.ai} {view.persona.name} · {mode === "voice" ? `음성 ${T.call}` : "텍스트 채팅"}
           </div>
         </div>
         {recorder.recording && (
@@ -340,7 +344,11 @@ export function Conversation(props: {
           <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto px-4 py-6">
             {visibleLines.length === 0 && streaming === null && (
               <p className="mx-auto max-w-md rounded-lg bg-slate-100 px-4 py-3 text-center text-sm text-slate-600">
-                {mode === "voice"
+                {lead
+                  ? mode === "voice"
+                    ? "면담이 연결되면 먼저 말을 걸어 주세요. 말을 멈추면 구성원이 답합니다. 예) \"○○ 님, 잠깐 이야기 나눌 수 있을까요?\""
+                    : "구성원이 들어왔습니다. 먼저 말을 걸어 주세요."
+                  : mode === "voice"
                   ? "통화가 연결되면 먼저 인사해 주세요. 말을 멈추면 고객이 답합니다. 예) \"안녕하세요, 상담원 OOO입니다.\""
                   : "고객이 채팅에 들어왔습니다. 먼저 인사해 주세요."}
               </p>
@@ -397,10 +405,13 @@ export function Conversation(props: {
                 </Button>
               </form>
             ) : (
-              <VoiceControls voice={voice} allowText={props.allowText} onSwitchToText={switchToText} disabled={ending} />
+              <VoiceControls voice={voice} allowText={props.allowText} onSwitchToText={switchToText} disabled={ending} terms={T} />
             )}
             {/* 쉬운 설명: 조작줄. 실제 상담 프로그램처럼 호전환(연결·이관)과 종료를 양 끝에 떨어뜨려 둡니다. */}
             <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              {lead ? (
+                <span />
+              ) : (
               <Button
                 variant="secondary"
                 size="sm"
@@ -410,6 +421,7 @@ export function Conversation(props: {
               >
                 ↪ 연결·이관{handoffTargets.length > 0 && <span className="ml-1 text-xs text-slate-500">({handoffTargets.length})</span>}
               </Button>
+              )}
               <Button
                 variant="danger"
                 size="sm"
@@ -426,8 +438,8 @@ export function Conversation(props: {
 
         {showBriefing && (
           <ResizableSidePanel>
-            {view.showEmotionToLearner && <EmotionMeter level={emotion} />}
-            <BriefingCard view={view} compact onHandoff={ending ? undefined : openHandoff} />
+            {view.showEmotionToLearner && <EmotionMeter level={emotion} domain={view.domain} />}
+            <BriefingCard view={view} compact onHandoff={ending || lead ? undefined : openHandoff} />
           </ResizableSidePanel>
         )}
       </div>
@@ -452,7 +464,9 @@ function Bubble({ role, text, pending }: { role: "learner" | "customer"; text: s
 
 /** 서버가 대화를 끝낸 이유를 수강생에게 보여 줄 문구 */
 // 쉬운 설명: 종료 사유별 안내 문구입니다. '고객이 끊음'은 마지막 감정이 '매우 화남'(4)이면 화가 나서 끊은 것으로 안내합니다.
-function endNoticeText(reason: string | null | undefined, lastEmotion: number | null | undefined): string {
+function endNoticeText(reason: string | null | undefined, lastEmotion: number | null | undefined, domain?: string): string {
+  // 쉬운 설명: 리더십 면담은 리더가 마무리하면 끝납니다(구성원이 먼저 끊지 않음).
+  if (domain === "leadership" && reason === "resolved") return "리더가 면담을 마무리해 면담이 끝났습니다.";
   switch (reason) {
     case "customer_left":
       return (lastEmotion ?? 0) >= 4
@@ -478,11 +492,14 @@ function VoiceControls({
   allowText,
   onSwitchToText,
   disabled,
+  terms: T,
 }: {
   voice: ReturnType<typeof useVoiceCall>;
   allowText: boolean;
   onSwitchToText: () => void;
   disabled: boolean;
+  /** 화면 말 (고객·통화 / 구성원·면담) */
+  terms: RoleTerms;
 }) {
   const connected = voice.state === "connected";
   // 쉬운 설명: 지금 통화 상태 문구. 음소거 중이면 그 사실을 가장 먼저 알려 줍니다.
@@ -490,14 +507,14 @@ function VoiceControls({
     idle: "연결 전",
     connecting: "연결 중…",
     connected: voice.muted
-      ? "음소거 중 · 고객이 내 말을 듣지 못해요"
+      ? `음소거 중 · ${T.ai}이 내 말을 듣지 못해요`
       : voice.customerSpeaking
-        ? "고객이 말하는 중"
+        ? `${T.ai}이 말하는 중`
         : voice.learnerSpeaking
           ? "듣고 있어요"
-          : "통화 중 · 말씀하시면 고객이 답합니다",
+          : `${T.call} 중 · 말씀하시면 ${T.ai}이 답합니다`,
     failed: "연결 실패",
-    closed: "통화 종료",
+    closed: `${T.call} 종료`,
   };
   return (
     <div className="mt-2 flex flex-wrap items-center gap-3">
@@ -519,7 +536,7 @@ function VoiceControls({
       </div>
       {voice.state === "idle" || voice.state === "failed" || voice.state === "closed" ? (
         <Button onClick={voice.connect} disabled={disabled}>
-          {voice.state === "idle" ? "통화 연결" : "다시 연결"}
+          {voice.state === "idle" ? `${T.call} 연결` : "다시 연결"}
         </Button>
       ) : (
         // 쉬운 설명: [음소거]를 누르면 내 마이크만 꺼집니다. 옆 사람과 이야기하거나 설명할 때 씁니다.

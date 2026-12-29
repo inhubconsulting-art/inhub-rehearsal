@@ -28,9 +28,9 @@ import { HttpError } from "@/lib/auth";
 export async function buildLiveInstructions(session: SessionRow, content: ScenarioContent): Promise<string> {
   let instructions =
     buildCustomerInstructions(content, "voice") +
-    `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion, { voice: true })}`;
+    `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion, { voice: true, domain: content.domain })}`;
   // 쉬운 설명: 이미 주고받은 말이 있으면 다시 연결된 것이므로, 지금까지의 대화를 알려 이어서 말하게 합니다.
-  instructions += buildReconnectBlock(await getMessages(session.id));
+  instructions += buildReconnectBlock(await getMessages(session.id), content.domain);
   return instructions;
 }
 

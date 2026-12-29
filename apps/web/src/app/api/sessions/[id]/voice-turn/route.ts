@@ -99,8 +99,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const learnerTurns = history.filter((m) => m.role === "learner").length;
     // 쉬운 설명: 분노 경고 단계. 방금 고객 말을 만들 때 쓴 단계(종료 판단용)와, 다음 고객 말에 줄 단계(안내용).
     const earlier = history.filter((m) => m.role === "customer" && m.seq < customerMsg.seq).map((m) => m.emotion);
-    const rageUsed = rageStageFor(earlier, learnerTurns, content.persona.initialEmotion);
-    const rageNext = rageStageFor([...earlier, state.emotion], learnerTurns, content.persona.initialEmotion);
+    const rageUsed = rageStageFor(earlier, learnerTurns, content.persona.initialEmotion, content.domain);
+    const rageNext = rageStageFor([...earlier, state.emotion], learnerTurns, content.persona.initialEmotion, content.domain);
 
     const learnerTurnsSinceWrapUp = session.resolved_at
       ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
@@ -114,6 +114,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       handoffStatus: session.handoff?.status,
       rageStage: rageUsed,
       customerText: body.data.content,
+      domain: content.domain,
     });
     if (outcome.startWrapUp) {
       await adminClient().from("sessions").update({ resolved_at: new Date().toISOString() }).eq("id", session.id).then(() => {}, () => {});
@@ -129,9 +130,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       rage: rageNext,
       wrapUp: Boolean(session.resolved_at) || outcome.startWrapUp,
       liveHeader: true,
+      domain: content.domain,
     });
     const shouldSend = state.emotion !== prevEmotion || rageNext !== "none" || outcome.startWrapUp;
-    const turnNote = outcome.endReason ? "" : buildTurnNote({ rage: rageNext, behaviors: state.behaviors });
+    const turnNote = outcome.endReason ? "" : buildTurnNote({ rage: rageNext, behaviors: state.behaviors, domain: content.domain });
     if (outcome.handoffPending) {
       await adminClient()
         .from("sessions")

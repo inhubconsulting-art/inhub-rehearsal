@@ -19,9 +19,11 @@
  *     고객이 인사 없이 뚝 끊기는 문제가 있어 둘 다 없앴습니다. 이제 '해결' 종료는 고객이 마무리 말을 했을 때뿐입니다.
  *  4) 최대 턴 수 도달 또는 제한 시간 → 종료 (최후의 안전장치)
  *  ※ 상담원 안내가 틀리거나 빠져도 고객은 모르므로 대화는 끝날 수 있고, 그 부분은 평가에서 감점됩니다.
+ *  ※ (2026-12-29) 리더십(원온원 코칭) 시나리오는 위 규칙 대신 leadership/flow.ts 의 면담 종료 규칙을 씁니다(경고·끊기 없음).
  * =====================
  */
 import { MAX_EMOTION, type CustomerState, type EndReason } from "./emotion";
+import { decideLeadershipOutcome } from "./leadership/flow";
 
 
 /** 고객 감정이 '매우 화남'(최고 단계)이 되면 종료하되, 수강생이 최소 이만큼은 말한 뒤부터 적용 (첫마디 한 번에 끝나는 것 방지) */
@@ -42,7 +44,14 @@ export type RageStage = "none" | "warn" | "final";
  */
 // 쉬운 설명: 지금 '매우 화남'이고 상담원이 4번 이상 말했으면 경고 단계입니다. 바로 앞 고객 말도 이미 그 상태에서
 //   나왔다면(= 그때 경고를 했음) 이번이 마지막(final) 단계입니다. 고객이 누그러지면 자연히 none 으로 돌아갑니다.
-export function rageStageFor(customerEmotions: (number | null | undefined)[], learnerTurns: number, startEmotion: number): RageStage {
+export function rageStageFor(
+  customerEmotions: (number | null | undefined)[],
+  learnerTurns: number,
+  startEmotion: number,
+  /** 시나리오 분야. 리더십 면담에는 '끊기 전 경고'가 없어서 늘 none */
+  domain?: string,
+): RageStage {
+  if (domain === "leadership") return "none";
   const last = customerEmotions.at(-1) ?? startEmotion;
   if (last < MAX_EMOTION || learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS) return "none";
   const before = customerEmotions.length >= 2 ? customerEmotions.at(-2) : null;
@@ -145,7 +154,10 @@ export function decideTurnOutcome(input: {
   rageStage?: RageStage;
   /** 방금 고객 말 원문 (끊는 말을 실제로 했는지 판단 AI와 함께 확인) */
   customerText?: string;
+  /** 시나리오 분야. 리더십이면 면담 종료 규칙(leadership/flow.ts)으로 넘김 */
+  domain?: string;
 }): TurnOutcome {
+  if (input.domain === "leadership") return decideLeadershipOutcome(input);
   const { state } = input;
   const out: TurnOutcome = { endReason: null, startWrapUp: false, handoffPending: false };
 

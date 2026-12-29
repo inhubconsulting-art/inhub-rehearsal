@@ -11,8 +11,21 @@
  * =====================
  */
 import { COMPETENCY_LABELS, type ScenarioContent } from "./scenario";
-import { type BehaviorTag, clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
+import { type AnyBehaviorTag, type BehaviorTag, BEHAVIOR_TAGS, clampEmotion, EMOTION_LABELS, MAX_EMOTION } from "./emotion";
 import { ANGRY_EMOTION, RAGE_QUIT_MIN_LEARNER_TURNS, type RageStage } from "./flow";
+// 쉬운 설명: 리더십(원온원 코칭) 지시문은 leadership/ 폴더에 따로 있습니다. 아래 함수들은 분야가 리더십이면 맨 앞에서 그쪽으로 넘겨줍니다.
+import {
+  buildLeadershipClassifierPrompt,
+  buildLeadershipEmotionDirective,
+  buildLeadershipLiveFeedbackParts,
+  buildLeadershipReconnectBlock,
+  buildLeadershipTurnNote,
+  buildMemberInstructions,
+  LEADERSHIP_BACKCHANNEL_RESUME_NOTE,
+  LEADERSHIP_INTERRUPTED_DIRECTIVE,
+  LEADERSHIP_WRAP_UP_DIRECTIVE,
+  type LeadershipBehaviorTag,
+} from "./leadership";
 
 /** 프롬프트 구조가 바뀌면 올린다. 평가 결과와 함께 저장되어 비교·회귀 테스트에 쓰인다. */
 // 쉬운 설명: 지시문을 고치면 이 날짜를 올리세요. 어떤 지시문으로 평가했는지 리포트마다 기록됩니다.
@@ -40,6 +53,7 @@ const bullets = (items: string[]) => (items.length ? items.map((s) => `- ${s}`).
 // 쉬운 설명: ① AI 고객 지시문. 위쪽은 모든 시나리오 공통 규칙, 아래쪽은 시나리오별 내용입니다.
 //   고객에게는 '고객이 실제로 아는 것'만 줍니다. 상담원용 브리핑(정책·사실)은 주지 않습니다.
 export function buildCustomerInstructions(c: ScenarioContent, mode: "text" | "voice"): string {
+  if (c.domain === "leadership") return buildMemberInstructions(c, mode);
   const common = `# 역할
 당신은 CS(고객 응대) 교육용 롤플레이에서 '고객' 역할을 맡은 배우입니다. 상대는 고객 응대를 연습하는 상담원(수강생)입니다.
 
@@ -248,6 +262,17 @@ export const INTERRUPTED_DIRECTIVE = `# 방금 상황: 상담원이 당신 말�
 단, 상담원이 "네", "음"처럼 짧게 맞장구만 쳤다면 신경 쓰지 않고 하던 이야기를 이어 갑니다.
 '이번 답변 규칙'(끊기 전 경고, 끊는 말)을 받은 상태라면 그 규칙을 먼저 따릅니다. 이때 끊긴 것에 대한 반응은 생략하거나 반 문장으로 줄입니다.`;
 
+/** 분야에 맞는 말 끊김 쪽지 (리더십이면 구성원용) */
+export function interruptedDirectiveFor(domain: string | undefined): string {
+  return domain === "leadership" ? LEADERSHIP_INTERRUPTED_DIRECTIVE : INTERRUPTED_DIRECTIVE;
+}
+/** 맞장구로 AI 목소리가 잠깐 멈췄을 때 이어서 말하게 하는 안내 (분야별) */
+export function backchannelResumeNoteFor(domain: string | undefined): string {
+  return domain === "leadership"
+    ? LEADERSHIP_BACKCHANNEL_RESUME_NOTE
+    : "(상담원이 맞장구를 쳐서 당신 말이 잠깐 멈췄습니다. 처음부터 다시 말하지 말고, 멈춘 곳에서 하던 말을 짧게 이어서 마무리하세요.)";
+}
+
 /** 감정 판단용 대화 글: 끼어든 상담원 말 앞에 INTERRUPT_MARK 를 붙임 (DB 원문은 그대로) */
 export function markInterruptions<T extends { seq: number; role: string; content: string }>(lines: T[], interruptedSeqs: Iterable<number>): T[] {
   const set = new Set(interruptedSeqs);
@@ -320,8 +345,16 @@ const BEHAVIOR_NOTES: Record<BehaviorTag, string> = {
   화가 나 있더라도 날 선 말투를 한 단계 누그러뜨립니다. 다만 해결책이 없으면 용건은 계속 확인합니다.`,
 };
 
-function behaviorSection(behaviors: readonly BehaviorTag[] | undefined): string {
-  const notes = [...new Set(behaviors ?? [])].map((b) => BEHAVIOR_NOTES[b]).filter(Boolean);
+/** 잘한 행동 목록에서 CS 태그만 (리더십 태그가 섞여 와도 CS 쪽지에는 안 들어감) */
+function csTags(behaviors: readonly AnyBehaviorTag[] | undefined): BehaviorTag[] {
+  return (behaviors ?? []).filter((b): b is BehaviorTag => (BEHAVIOR_TAGS as readonly string[]).includes(b));
+}
+function leadershipTags(behaviors: readonly AnyBehaviorTag[] | undefined): LeadershipBehaviorTag[] {
+  return (behaviors ?? []).filter((b): b is LeadershipBehaviorTag => !(BEHAVIOR_TAGS as readonly string[]).includes(b));
+}
+
+function behaviorSection(behaviors: readonly AnyBehaviorTag[] | undefined): string {
+  const notes = [...new Set(csTags(behaviors))].map((b) => BEHAVIOR_NOTES[b]).filter(Boolean);
   return notes.length ? `\n\n# 방금 상담원의 좋은 응대 (이번 답변에 반영)\n${notes.join("\n")}` : "";
 }
 
@@ -331,11 +364,14 @@ export function buildEmotionDirective(
     rage?: RageStage;
     tooEarlyToLeave?: boolean;
     voice?: boolean;
-    behaviors?: readonly BehaviorTag[];
+    behaviors?: readonly AnyBehaviorTag[];
     /** 음성 통화: 경고·끊는 말 규칙은 대답 직전 쪽지(buildTurnNote)로 따로 보내므로 여기서는 빼기 */
     turnRuleSeparate?: boolean;
+    /** 시나리오 분야 (리더십이면 '지금 당신의 마음' 안내로 넘김) */
+    domain?: string;
   },
 ): string {
+  if (opts?.domain === "leadership") return buildLeadershipEmotionDirective(level, { voice: opts.voice });
   const lv = clampEmotion(level);
   // 쉬운 설명: 화가 났어도 경고 전에는 스스로 끊지 않게 합니다(NO_QUIT). 끊는 때는 경고 단계 안내(RAGE_WARN → RAGE_FINAL)를 따릅니다.
   //   (대화 초반(tooEarlyToLeave)이어도 같은 NO_QUIT 규칙이라 따로 나누지 않음)
@@ -384,7 +420,10 @@ export function buildLiveFeedbackParts(opts: {
   wrapUp?: boolean;
   /** GPT-Live·Gemini 처럼 덧붙이는 방식이면 true (갱신 머리말을 붙임) */
   liveHeader?: boolean;
+  /** 시나리오 분야 (리더십이면 리더십 피드백으로 넘김) */
+  domain?: string;
 }): string[] {
+  if (opts.domain === "leadership") return buildLeadershipLiveFeedbackParts(opts);
   const first = [opts.liveHeader ? LIVE_FEEDBACK_HEADER : "", opts.wrapUp ? WRAP_UP_DIRECTIVE : ""].filter(Boolean).join("\n\n");
   const emotion = buildEmotionDirective(opts.emotion, { voice: true, rage: opts.rage, turnRuleSeparate: true });
   return first ? [first, emotion] : [emotion];
@@ -394,7 +433,8 @@ export function buildLiveFeedbackParts(opts: {
 const TURN_NOTE_HEADER = `# 이번 답변 안내 (바로 다음 답변 한 번에만 적용 · 가장 우선)
 전에 받은 '이번 답변 안내'는 이미 지난 것입니다. 이 안내가 말이 끊긴 것에 대한 반응보다 우선합니다.`;
 
-export function buildTurnNote(opts: { rage?: RageStage; behaviors?: readonly BehaviorTag[] }): string {
+export function buildTurnNote(opts: { rage?: RageStage; behaviors?: readonly AnyBehaviorTag[]; domain?: string }): string {
+  if (opts.domain === "leadership") return buildLeadershipTurnNote({ behaviors: leadershipTags(opts.behaviors) });
   const rule = opts.rage === "warn" ? RAGE_WARN : opts.rage === "final" ? RAGE_FINAL : "";
   const behaviors = behaviorSection(opts.behaviors).trim();
   if (!rule && !behaviors) return "";
@@ -402,7 +442,7 @@ export function buildTurnNote(opts: { rage?: RageStage; behaviors?: readonly Beh
   const voice =
     opts.rage === "warn" || opts.rage === "final"
       ? TURN_VOICE[opts.rage]
-      : [...new Set(opts.behaviors ?? [])].map((b) => TURN_VOICE[b]).filter(Boolean)[0];
+      : [...new Set(csTags(opts.behaviors))].map((b) => TURN_VOICE[b]).filter(Boolean)[0];
   const tail = [
     voice ? `- 이번 답변 목소리: ${voice} 내용만 그렇게 말하지 말고 목소리로도 드러냅니다.` : "",
     "- 전화 통화입니다. 1~2문장, 5초 안팎으로 짧게 말합니다.",
@@ -413,7 +453,8 @@ export function buildTurnNote(opts: { rage?: RageStage; behaviors?: readonly Beh
 }
 
 /** 쉬운 설명: 다시 연결된 통화에서 지금까지의 대화를 AI 고객에게 알려 주는 부분 (대화가 없으면 빈 글) */
-export function buildReconnectBlock(prev: { role: string; content: string }[]): string {
+export function buildReconnectBlock(prev: { role: string; content: string }[], domain?: string): string {
+  if (domain === "leadership") return buildLeadershipReconnectBlock(prev);
   if (!prev.length) return "";
   const transcript = prev.map((m) => `${m.role === "learner" ? "상담원" : "고객(당신)"}: ${m.content}`).join("\n");
   return `\n\n# 통화가 잠시 끊겼다가 다시 연결되었습니다\n지금까지의 대화:\n${transcript}\n\n다시 연결된 것을 짧게 언급하고 대화를 이어가세요. 처음 용건을 다시 말하지 마세요.`;
@@ -423,7 +464,10 @@ export function buildReconnectBlock(prev: { role: string; content: string }[]): 
 // 쉬운 설명: 텍스트 대화에서 AI 고객 지시문 뒤에 붙는 부분입니다. 실서비스와 시뮬레이터가 같은 함수를 씁니다.
 //   learnerTurns: 이번 수강생 메시지까지 포함한 수강생 발화 수. rage: 이번 답변의 분노 경고 단계(flow.ts rageStageFor).
 //   경고 단계면 '한 번 더 그러면 끊겠다' 경고를, 마지막 단계면 '끊는 말'을 하게 해 실습이 자연스럽게 끝나게 합니다.
-export function buildTurnDirectives(opts: { emotion: number; wrapUp: boolean; learnerTurns: number; rage?: RageStage }): string {
+export function buildTurnDirectives(opts: { emotion: number; wrapUp: boolean; learnerTurns: number; rage?: RageStage; domain?: string }): string {
+  if (opts.domain === "leadership") {
+    return `${opts.wrapUp ? `\n\n${LEADERSHIP_WRAP_UP_DIRECTIVE}` : ""}\n\n${buildLeadershipEmotionDirective(opts.emotion)}`;
+  }
   //   아직 4번이 안 됐으면 '아직 끊지 말라'고 알려, 고객이 "끊겠습니다"라고 해 놓고 대화가 계속되는 어색함을 막습니다.
   const tooEarlyToLeave = opts.learnerTurns < RAGE_QUIT_MIN_LEARNER_TURNS;
   return `${opts.wrapUp ? `\n\n${WRAP_UP_DIRECTIVE}` : ""}\n\n${buildEmotionDirective(opts.emotion, { rage: opts.rage, tooEarlyToLeave })}`;
@@ -451,6 +495,7 @@ export function buildClassifierPrompt(
   prevEmotion: number,
   opts?: { beforeReply?: boolean },
 ): string {
+  if (c.domain === "leadership") return buildLeadershipClassifierPrompt(c, lines, prevEmotion, INTERRUPT_MARK, opts);
   const emotionLine = opts?.beforeReply
     ? "- emotion: 마지막 상담원 발화를 들은 지금 고객의 감정 (0~4 정수, 고객은 곧 이 감정으로 대답합니다). 한 턴에 2단계 이상 급변하는 것은 드뭅니다."
     : "- emotion: 마지막 고객 발화 시점의 감정 (0~4 정수). 한 턴에 2단계 이상 급변하는 것은 드뭅니다.";

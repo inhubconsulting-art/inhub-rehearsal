@@ -19,11 +19,7 @@
  * =====================
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BACKCHANNEL_MAX_MS, INTERRUPTED_DIRECTIVE, isBackchannel } from "@inhub/shared";
-
-/** 맞장구 때문에 고객 말이 잠깐 멈췄을 때, 이어서 말하게 하는 짧은 안내 */
-const BACKCHANNEL_RESUME_NOTE =
-  "(상담원이 맞장구를 쳐서 당신 말이 잠깐 멈췄습니다. 처음부터 다시 말하지 말고, 멈춘 곳에서 하던 말을 짧게 이어서 마무리하세요.)";
+import { BACKCHANNEL_MAX_MS, backchannelResumeNoteFor, interruptedDirectiveFor, isBackchannel } from "@inhub/shared";
 import { connectGemini, connectGptLive, type LiveConnection, type LiveHandlers } from "./liveVoiceClient";
 
 type CallState = "idle" | "connecting" | "connected" | "failed" | "closed";
@@ -40,8 +36,13 @@ export function useVoiceCall(
   opts?: {
     /** (2026-12-28) 녹음용: 내 마이크 소리와 AI 고객 소리가 준비되면 알려 줌 */
     onAudio?(streams: { mic: MediaStream; remote: MediaStream }): void;
+    /** 시나리오 분야 (리더십이면 AI 구성원에게 보내는 말 끊김·맞장구 안내가 리더십용으로 바뀜, 2026-12-29) */
+    domain?: string;
   },
 ) {
+  // 쉬운 설명: 맞장구 때문에 AI 목소리가 잠깐 멈췄을 때 이어서 말하게 하는 안내, 말 끊김 안내 (분야별 문구, prompt.ts)
+  const BACKCHANNEL_RESUME_NOTE = backchannelResumeNoteFor(opts?.domain);
+  const INTERRUPTED_NOTE = interruptedDirectiveFor(opts?.domain);
   const onAudioRef = useRef(opts?.onAudio);
   onAudioRef.current = opts?.onAudio;
   const [state, setState] = useState<CallState>("idle");
@@ -110,7 +111,7 @@ export function useVoiceCall(
           if (serverRecords || interrupt !== "none") return;
           interrupt = "pending";
           // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (짧은 맞장구면 무시하라고 안내에 있음)
-          liveRef.current?.inject(INTERRUPTED_DIRECTIVE);
+          liveRef.current?.inject(INTERRUPTED_NOTE);
         },
         onAudio: (st) => onAudioRef.current?.(st),
         onConnected: () => setState("connected"),

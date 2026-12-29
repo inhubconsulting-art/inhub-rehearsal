@@ -18,6 +18,7 @@ const BLANK: ScenarioContent = {
   industry: "public",
   type: "complaint",
   difficulty: "medium",
+  domain: "cs",
   channel: "phone",
   timeLimitSec: 600,
   maxTurns: 25,
@@ -49,6 +50,16 @@ const BLANK: ScenarioContent = {
   voice: { voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "", replyTiming: "instant" },
 };
 
+// 쉬운 설명: 리더십 분야로 들어와 '새 시나리오'를 누르면 리더십용 빈 양식(원온원 코칭 유형, 평가 항목 없음 — 판도라 엑셀로 채점)으로 시작합니다.
+const BLANK_LEADERSHIP: ScenarioContent = {
+  ...BLANK,
+  domain: "leadership",
+  type: "coaching",
+  briefing: { ...BLANK.briefing },
+  persona: { ...BLANK.persona, initialEmotion: 2 },
+  rubric: { ...BLANK.rubric, items: [] },
+};
+
 export default async function NewScenario({ searchParams }: { searchParams: Promise<{ cat?: string; client?: string; dept?: string }> }) {
   const u = await requirePageUser(["admin"]);
   const sel = readTreeSel(await searchParams);
@@ -60,7 +71,7 @@ export default async function NewScenario({ searchParams }: { searchParams: Prom
   return (
     <AppShell user={u}>
       <PageHeader title="새 시나리오" />
-      <ScenarioEditor initial={BLANK} taxonomy={taxonomy} classification={{ category: sel.cat ?? "cs", clientId, departmentId }} />
+      <ScenarioEditor initial={sel.cat === "leadership" ? BLANK_LEADERSHIP : BLANK} taxonomy={taxonomy} classification={{ category: sel.cat ?? "cs", clientId, departmentId }} />
     </AppShell>
   );
 }

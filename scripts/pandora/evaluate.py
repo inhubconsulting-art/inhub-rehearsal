@@ -68,6 +68,9 @@ DEFAULT_SETTINGS = {
     "evalModel": "",  # 비어 있으면 .env 또는 DEFAULT_MODEL
     "emotionModels": ["m44", "m11"],  # emotion/analyze.py 의 MODELS key
     "defaultClient": "인허브",  # 채점할 고객사 (자동 채점·웹 리포트 저장·채점 시험). 이 고객사의 평가표 엑셀로 채점
+    # 쉬운 설명: 리더십(원온원 코칭) 시나리오 상담을 채점할 고객사 (2026-12-29). 리더십 엑셀 평가표가 있는 고객사.
+    #   리더십 채점 코드는 leadership/ 폴더에 따로 있습니다(score_session 이 시나리오 분야를 보고 넘겨줌).
+    "leadershipClient": "",
     "pseudonymize": True,  # 채점 AI(OpenAI)로 보내기 전에 대화를 가명처리할지
     # 쉬운 설명: 채점 AI의 생각 깊이(reasoning effort). 비우면 모델 기본값. 높일수록 점수가 덜 흔들리지만 느리고 비쌈.
     #   쓸 수 있는 값: none / low / medium / high (.env 의 PANDORA_EVAL_REASONING 이 있으면 그 값이 먼저)
@@ -1110,10 +1113,18 @@ def score_session(
     models: emo.Models, client, session_id: str, arg_model: str | None = None, save: bool = True, arg_client: str | None = None
 ) -> dict | None:
     """상담 하나: 감정 분석 → 채점(판정 예시 포함, 설정의 채점할 고객사 엑셀) → DB 저장 → 노트북에도 리포트 파일."""
+    conv = load_session(session_id)
+    # 쉬운 설명: 리더십(원온원 코칭) 시나리오 상담이면 리더십 채점(leadership/evaluate_coaching.py)으로 넘깁니다 (2026-12-29).
+    #   CS 채점은 아래 그대로입니다.
+    sc = load_scenario(conv)
+    if (sc or {}).get("domain") == "leadership":
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "leadership"))
+        import evaluate_coaching as lc  # noqa: E402
+
+        return lc.score_coaching_session(client, conv, sc, arg_model, save=save, arg_client=arg_client)
     settings = load_settings()
     model = resolve_model(arg_model, settings)
     rubric = load_for_client(arg_client or settings["defaultClient"] or None, settings)
-    conv = load_session(session_id)
     learner_seqs = {l["seq"] for l in conv["lines"] if l["role"] == "learner"}
     if not learner_seqs:
         # 기존 채점과 같은 규칙: 상담사가 한마디도 안 했으면 평가하지 않음
@@ -1133,7 +1144,7 @@ def score_session(
             print(f"  음성 분석: {av.summary_text(voice).splitlines()[2] if voice.get('ok') else voice.get('note')}", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print(f"  ※ 음성 분석 실패 (음성은 잠정 점수로 채점): {e}", file=sys.stderr)
-    ev = evaluate(client, model, conv, scenario_block(load_scenario(conv), conv.get("end_reason")), emotion_block(models, er), True, rubric, voice)
+    ev = evaluate(client, model, conv, scenario_block(sc, conv.get("end_reason")), emotion_block(models, er), True, rubric, voice)
     result = web_result(ev, emotion_for_web(models, er), learner_seqs)
     if save:
         save_to_db(session_id, result, model)

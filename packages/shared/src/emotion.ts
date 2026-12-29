@@ -6,6 +6,7 @@
  * =====================
  */
 import { z } from "zod";
+import { LEADERSHIP_BEHAVIOR_LABELS, LEADERSHIP_BEHAVIOR_TAGS, type LeadershipBehaviorTag } from "./leadership/emotion";
 
 export const EMOTION_LABELS = ["차분", "약간 불만", "불만", "화남", "매우 화남"] as const;
 export const MAX_EMOTION = 4;
@@ -27,6 +28,12 @@ export const BEHAVIOR_LABELS: Record<BehaviorTag, string> = {
   empathy: "공감 표현",
 };
 
+/** 분야와 상관없이 쓰는 '잘한 행동' 태그 (CS 2개 + 리더십 3개, 2026-12-29) */
+export type AnyBehaviorTag = BehaviorTag | LeadershipBehaviorTag;
+export function behaviorLabel(tag: AnyBehaviorTag): string {
+  return (BEHAVIOR_LABELS as Record<string, string>)[tag] ?? (LEADERSHIP_BEHAVIOR_LABELS as Record<string, string>)[tag] ?? tag;
+}
+
 /** 매 고객 발화 직후 판단하는 고객 상태 */
 export const CustomerStateSchema = z.object({
   /** 0(차분)~4(매우 화남) */
@@ -44,7 +51,18 @@ export const CustomerStateSchema = z.object({
   /** 판단 근거 한 줄 */
   reason: z.string(),
 });
-export type CustomerState = z.infer<typeof CustomerStateSchema>;
+/**
+ * 쉬운 설명: 리더십 면담용 판단 양식 (2026-12-29). 모양은 CS와 같고, '잘한 행동' 태그만 리더십 3가지로 바뀝니다.
+ *   (emotion 은 '마음 열림 정도' 0 적극 참여 ~ 4 닫힘, handoffAccepted 는 늘 false)
+ */
+export const LeadershipStateSchema = CustomerStateSchema.extend({
+  behaviors: z.array(z.enum(LEADERSHIP_BEHAVIOR_TAGS)),
+});
+/** 판단 AI에게 줄 양식: 분야가 리더십이면 리더십 양식, 아니면 CS 양식(예전 그대로) */
+export function customerStateSchemaFor(domain: string | undefined) {
+  return domain === "leadership" ? LeadershipStateSchema : CustomerStateSchema;
+}
+export type CustomerState = Omit<z.infer<typeof CustomerStateSchema>, "behaviors"> & { behaviors: AnyBehaviorTag[] };
 
 /** 판단 AI 호출이 실패했을 때 쓰는 기본값 (직전 감정 유지, 아무것도 판단하지 않음) */
 export function fallbackCustomerState(prevEmotion: number): CustomerState {

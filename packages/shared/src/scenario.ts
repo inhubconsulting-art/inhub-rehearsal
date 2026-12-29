@@ -130,7 +130,9 @@ export function turnDetectionFor(wait: WaitForLearner | undefined) {
 
 /**
  * 쉬운 설명: 시나리오 '분야'. 시나리오 목록을 분야 → 고객사 → 부서 순서로 나눠 보여 줄 때 첫 단계입니다(2026-12-28).
- *   cs = 고객 응대(AI가 고객 역할), leadership = 리더십(AI가 팀원 역할 — 지시문은 아직 준비 중이라 지금은 분류 이름만).
+ *   cs = 고객 응대(AI가 고객 역할), leadership = 리더십(AI가 구성원 역할, 원온원 코칭 면담).
+ *   (2026-12-29) 시나리오 내용(content.domain)에도 같은 값을 저장해서, AI 지시문·종료 규칙·화면 말이 분야에 따라 갈라집니다.
+ *   리더십 쪽 코드는 모두 leadership/ 폴더에 있습니다.
  *   고객사·부서는 DB 표(clients, departments)에서 관리합니다.
  */
 export const SCENARIO_CATEGORIES = ["cs", "leadership"] as const;
@@ -141,12 +143,21 @@ export const SCENARIO_CATEGORY_LABELS: Record<ScenarioCategory, string> = {
 };
 
 export const SCENARIO_TYPES = ["inquiry", "complaint", "retention", "procedure"] as const;
-export const SCENARIO_TYPE_LABELS: Record<(typeof SCENARIO_TYPES)[number], string> = {
+/** 쉬운 설명: 리더십 시나리오 유형 (2026-12-29). CS 목록(SCENARIO_TYPES)에는 넣지 않아 CS 화면의 유형 고르기는 그대로입니다. */
+export const LEADERSHIP_SCENARIO_TYPES = ["coaching"] as const;
+export const ALL_SCENARIO_TYPES = [...SCENARIO_TYPES, ...LEADERSHIP_SCENARIO_TYPES] as const;
+export type ScenarioType = (typeof ALL_SCENARIO_TYPES)[number];
+export const SCENARIO_TYPE_LABELS: Record<ScenarioType, string> = {
   inquiry: "문의",
   complaint: "컴플레인",
   retention: "해지 방어",
   procedure: "절차 안내",
+  coaching: "원온원 코칭",
 };
+/** 분야에 맞는 유형 목록 (편집기에서 고를 수 있는 것) */
+export function scenarioTypesFor(domain: ScenarioCategory | undefined): readonly ScenarioType[] {
+  return domain === "leadership" ? LEADERSHIP_SCENARIO_TYPES : SCENARIO_TYPES;
+}
 
 export const DIFFICULTIES = ["easy", "medium", "hard"] as const;
 export const DIFFICULTY_LABELS: Record<(typeof DIFFICULTIES)[number], string> = {
@@ -172,8 +183,10 @@ export const RequiredStepSchema = z.object({
 export const ScenarioContentSchema = z.object({
   title: z.string().min(1),
   industry: z.enum(INDUSTRIES),
-  type: z.enum(SCENARIO_TYPES),
+  type: z.enum(ALL_SCENARIO_TYPES),
   difficulty: z.enum(DIFFICULTIES),
+  /** 분야 (cs: AI가 고객 / leadership: AI가 구성원). 예전 시나리오는 값이 없어서 자동으로 cs */
+  domain: z.enum(SCENARIO_CATEGORIES).default("cs"),
   channel: z.enum(["phone", "chat"]).default("phone"),
   /** 대화 제한 시간(초) */
   timeLimitSec: z.number().int().min(60).max(3600).default(600),
@@ -220,7 +233,8 @@ export const ScenarioContentSchema = z.object({
 
   /** 평가 루브릭 (평가 프롬프트에만 사용) */
   rubric: z.object({
-    items: z.array(RubricItemSchema).min(1),
+    /** CS 는 1개 이상 필수(아래 superRefine). 리더십은 판도라가 엑셀 평가표로 채점하므로 비워도 됨 */
+    items: z.array(RubricItemSchema).default([]),
     requiredSteps: z.array(RequiredStepSchema).default([]),
     /** 고객이 묻지 않아도 상담원이 반드시 안내해야 할 내용 (빠뜨리거나 틀리면 감점). 고객은 모름 */
     mustInform: z.array(z.string()).default([]),
@@ -245,7 +259,16 @@ export const ScenarioContentSchema = z.object({
       replyTiming: z.enum(REPLY_TIMINGS).default("instant"),
     })
     .default({ voice: "marin", toneInstruction: "", waitForLearner: "patient", model: "", replyTiming: "instant" }),
-});
+})
+  // 쉬운 설명: CS 는 예전처럼 평가 루브릭 항목이 1개 이상 있어야 저장됩니다(리더십은 예외).
+  .superRefine((c, ctx) => {
+    if (c.domain === "cs" && c.rubric.items.length < 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.too_small, minimum: 1, type: "array", inclusive: true, path: ["rubric", "items"], message: "평가 항목을 1개 이상 넣어 주세요." });
+    }
+    if (c.domain === "cs" && c.type === "coaching") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["type"], message: "원온원 코칭 유형은 리더십 분야에서만 쓸 수 있어요." });
+    }
+  });
 
 export type ScenarioContent = z.infer<typeof ScenarioContentSchema>;
 export type RubricItem = z.infer<typeof RubricItemSchema>;
@@ -258,6 +281,7 @@ export function toLearnerView(c: ScenarioContent) {
     type: c.type,
     difficulty: c.difficulty,
     channel: c.channel,
+    domain: c.domain,
     timeLimitSec: c.timeLimitSec,
     maxTurns: c.maxTurns,
     showEmotionToLearner: c.showEmotionToLearner,

@@ -84,14 +84,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     // 쉬운 설명: 통화를 시작(또는 재연결)할 때의 고객 감정을 지시문 끝에 붙입니다. 통화 중 감정이 바뀌면 worker 가 따로 알려 줍니다.
     let instructions =
       buildCustomerInstructions(content, "voice") +
-      `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion, { voice: true })}`;
+      `\n\n${buildEmotionDirective(session.current_emotion ?? content.persona.initialEmotion, { voice: true, domain: content.domain })}`;
 
     // 재접속: 이전 통화를 정리하고 지금까지의 대화를 이어서 진행
     // 쉬운 설명: 다시 연결하는 경우: 이전 통화를 끊고, 지금까지의 대화를 AI 고객에게 알려 이어서 말하게 합니다.
     //   (worker 도 통화 중 지시문을 새로 쓸 때 같은 buildReconnectBlock 으로 이 부분을 다시 만듭니다)
     if (session.openai_call_id) {
       await hangupCall(session.openai_call_id).catch(() => {});
-      instructions += buildReconnectBlock(await getMessages(session.id));
+      instructions += buildReconnectBlock(await getMessages(session.id), content.domain);
     }
 
     // 쉬운 설명: 음성 통화 설정: 사용할 모델, AI 고객 지시문, 한국어 자막(전사), 목소리.

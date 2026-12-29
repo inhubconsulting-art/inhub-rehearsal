@@ -29,7 +29,7 @@
  */
 import WebSocket from "ws";
 import {
-  BEHAVIOR_LABELS,
+  behaviorLabel,
   buildCustomerInstructions,
   buildLiveFeedbackParts,
   buildTurnNote,
@@ -37,11 +37,11 @@ import {
   decideTurnOutcome,
   EVENT_TYPES,
   holdEmotionAfterInterruption,
-  INTERRUPTED_DIRECTIVE,
+  interruptedDirectiveFor,
   isBackchannel,
   markInterruptions,
   rageStageFor,
-  type BehaviorTag,
+  type AnyBehaviorTag,
   type RageStage,
   type CohortRow,
   type ScenarioContent,
@@ -130,7 +130,7 @@ class SidebandSession {
     this.resolvedAt = session.resolved_at ?? null;
     this.handoffStatus = session.handoff?.status ?? null;
     this.afterJudge = content.voice.replyTiming === "afterJudge";
-    this.lastFeedback = buildLiveFeedbackParts({ emotion: this.emotion }).join("\n\n");
+    this.lastFeedback = buildLiveFeedbackParts({ emotion: this.emotion, domain: content.domain }).join("\n\n");
   }
 
   start() {
@@ -360,7 +360,7 @@ class SidebandSession {
       const rageUsed = this.rageSent;
       if (!pre) {
         const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion).slice(0, -1); // 방금 말(감정 아직 없음) 제외
-        this.rageSent = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion);
+        this.rageSent = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion, this.content.domain);
       }
       this.emotion = state.emotion;
       await db.rpc("set_customer_emotion", { p_session_id: this.session.id, p_emotion: state.emotion });
@@ -377,6 +377,7 @@ class SidebandSession {
         handoffStatus: this.handoffStatus,
         rageStage: rageUsed,
         customerText: text,
+        domain: this.content.domain,
       });
       if (outcome.startWrapUp) {
         this.resolvedAt = new Date().toISOString();
@@ -408,8 +409,8 @@ class SidebandSession {
   }
 
   /** 시험 확인용 기록 (Railway 로그): 감정·잘한 행동·근거·판단에 걸린 시간 */
-  private judgeSummary(emotion: number, behaviors: readonly BehaviorTag[], reason: string, t0: number) {
-    const tags = behaviors.map((b) => BEHAVIOR_LABELS[b]).join(",") || "-";
+  private judgeSummary(emotion: number, behaviors: readonly AnyBehaviorTag[], reason: string, t0: number) {
+    const tags = behaviors.map((b) => behaviorLabel(b)).join(",") || "-";
     return `감정 ${emotion} · 잘한 행동 ${tags} · ${Date.now() - t0}ms · ${reason}`;
   }
 
@@ -419,7 +420,7 @@ class SidebandSession {
    *   대화 기록은 그대로 남고, 지난 피드백(예: '끊겠다고 경고하세요')은 남지 않습니다.
    */
   private applyFeedback(emotion: number, rage: RageStage): boolean {
-    const text = buildLiveFeedbackParts({ emotion, rage, wrapUp: Boolean(this.resolvedAt) }).join("\n\n");
+    const text = buildLiveFeedbackParts({ emotion, rage, wrapUp: Boolean(this.resolvedAt), domain: this.content.domain }).join("\n\n");
     if (text === this.lastFeedback) return false;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -434,8 +435,8 @@ class SidebandSession {
   }
 
   /** 쉬운 설명: 다음 대답 한 번에만 해당하는 쪽지(끊기 전 경고·끊는 말·상담원의 잘한 행동). 보낼 것이 없으면 아무것도 안 함 */
-  private sendTurnNote(rage: RageStage, behaviors: readonly BehaviorTag[]) {
-    const note = buildTurnNote({ rage, behaviors });
+  private sendTurnNote(rage: RageStage, behaviors: readonly AnyBehaviorTag[]) {
+    const note = buildTurnNote({ rage, behaviors, domain: this.content.domain });
     if (note) this.sendSystem(note);
   }
 
@@ -456,7 +457,7 @@ class SidebandSession {
   private sendInterruptNote() {
     this.deleteInterruptNote();
     const id = `intr_${this.callId.slice(-8)}_${++this.interruptNoteSeq}`.slice(0, 32);
-    if (this.sendSystem(INTERRUPTED_DIRECTIVE, id)) this.interruptNoteId = id;
+    if (this.sendSystem(interruptedDirectiveFor(this.content.domain), id)) this.interruptNoteId = id;
   }
 
   /** 쉬운 설명: 말 끊김 쪽지를 대화 기록에서 지우기 (그 한 번만 쓰고 쌓이지 않게) */
@@ -520,7 +521,7 @@ class SidebandSession {
     }
     // 쉬운 설명: 경고 단계는 '지금까지 고객 감정들 + 곧 할 대답의 감정'으로 계산합니다(바로 대답 방식보다 한 턴 빨리 경고).
     const earlier = msgs.filter((m) => m.role === "customer").map((m) => m.emotion);
-    const rage = rageStageFor([...earlier, emotion], this.learnerTurns, this.content.persona.initialEmotion);
+    const rage = rageStageFor([...earlier, emotion], this.learnerTurns, this.content.persona.initialEmotion, this.content.domain);
     return { emotion, rage, behaviors: state.behaviors, reason: state.reason };
   }
 
@@ -586,7 +587,7 @@ export async function attachSideband(sessionId: string, callId: string) {
   const prev = await getMessages(session.id);
   const learnerTurns = prev.filter((m) => m.role === "learner").length;
   // 쉬운 설명: 웹앱(voice/route.ts)이 통화를 열 때 넣은 것과 같은 '처음 지시문'(감정 안내 빼고). 피드백을 바꿀 때마다 이 뒤에 최신 피드백을 붙입니다.
-  const baseInstructions = buildCustomerInstructions(content, "voice") + buildReconnectBlock(prev);
+  const baseInstructions = buildCustomerInstructions(content, "voice") + buildReconnectBlock(prev, content.domain);
 
   const sb = new SidebandSession(session, callId, content, cohort.time_limit_sec ?? content.timeLimitSec, learnerTurns, baseInstructions);
   registry.set(sessionId, sb);

@@ -71,7 +71,7 @@ export function ScenarioClassification({
   return (
     <div className="space-y-2 md:col-span-2">
       <div className="grid gap-2 sm:grid-cols-3">
-        <Field label="분야" hint={value.category === "leadership" ? "리더십용 AI 팀원 역할은 준비 중이에요. 지금은 분류만 돼요." : undefined}>
+        <Field label="분야" hint={value.category === "leadership" ? "AI가 구성원(팀원) 역할로 원온원 코칭 면담을 해요. 채점은 판도라가 리더십 엑셀 평가표로 해요." : undefined}>
           <Select id="cls-category" value={value.category} onChange={(e) => onChange({ ...value, category: e.target.value as ScenarioCategory })}>
             {SCENARIO_CATEGORIES.map((x) => (
               <option key={x} value={x}>

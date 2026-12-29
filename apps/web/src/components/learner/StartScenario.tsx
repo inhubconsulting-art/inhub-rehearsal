@@ -58,6 +58,8 @@ export function StartScenario({
   learnerName?: string;
 }) {
   const router = useRouter();
+  // 쉬운 설명: 리더십(원온원 코칭)이면 '고객' 대신 '구성원', '통화' 대신 '면담'으로 안내합니다(2026-12-29).
+  const lead = view.domain === "leadership";
   const preferred: ConversationMode =
     initialMode && allowedModes.includes(initialMode)
       ? initialMode
@@ -161,7 +163,7 @@ export function StartScenario({
       <h3 className="font-semibold">대화 방식</h3>
       <div className="grid gap-2">
         {allowedModes.includes("voice") && (
-          <ModeOption checked={mode === "voice"} onClick={() => setMode("voice")} title="음성 통화" desc="마이크로 말하고 AI 고객의 목소리로 듣습니다. 헤드셋을 권장합니다." />
+          <ModeOption checked={mode === "voice"} onClick={() => setMode("voice")} title={lead ? "음성 면담" : "음성 통화"} desc={lead ? "마이크로 말하고 AI 구성원의 목소리로 듣습니다. 헤드셋을 권장합니다." : "마이크로 말하고 AI 고객의 목소리로 듣습니다. 헤드셋을 권장합니다."} />
         )}
         {allowedModes.includes("text") && (
           <ModeOption checked={mode === "text"} onClick={() => setMode("text")} title="텍스트 채팅" desc="채팅으로 응대합니다." />
@@ -204,10 +206,10 @@ export function StartScenario({
         </>
       ) : (
         <Button size="lg" className="w-full" onClick={start} disabled={busy || !running || baselineMissing}>
-          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : baselineMissing ? "마이크 점검 3문장을 먼저 읽어 주세요" : "고객 연결하기"}
+          {!running ? "지금은 실습 시간이 아닙니다" : busy ? "연결 중…" : baselineMissing ? "마이크 점검 3문장을 먼저 읽어 주세요" : lead ? "면담 시작하기" : "고객 연결하기"}
         </Button>
       )}
-      <p className="text-xs text-slate-500">연결되면 상담원인 여러분이 먼저 인사해 주세요.</p>
+      <p className="text-xs text-slate-500">{lead ? "연결되면 리더인 여러분이 먼저 말을 걸어 주세요." : "연결되면 상담원인 여러분이 먼저 인사해 주세요."}</p>
 
       {countdown !== null && (
         <div role="dialog" aria-modal="true" aria-labelledby="pre-call-title" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
@@ -218,7 +220,7 @@ export function StartScenario({
                   {view.title}
                 </h2>
                 <p className="text-sm text-slate-500">
-                  {busy ? "연결하고 있어요…" : <>고객 정보를 읽어 보세요. <b className="text-brand-600 tabular-nums">{countdown}초</b> 뒤 자동으로 연결돼요.</>}
+                  {busy ? "연결하고 있어요…" : <>{lead ? "구성원 정보를" : "고객 정보를"} 읽어 보세요. <b className="text-brand-600 tabular-nums">{countdown}초</b> 뒤 자동으로 연결돼요.</>}
                 </p>
               </div>
               <div className="flex items-center gap-2">

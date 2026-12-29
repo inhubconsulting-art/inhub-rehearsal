@@ -13,7 +13,7 @@ import {
   buildClassifierPrompt,
   checkBehaviors,
   clampEmotion,
-  CustomerStateSchema,
+  customerStateSchemaFor,
   fallbackCustomerState,
   INTERRUPT_MARK,
   type CustomerState,
@@ -44,7 +44,7 @@ export async function classifyCustomerState(
     model: serverEnv.classifierModel,
     ...reasoningOpt(),
     input: buildClassifierPrompt(content, lines.slice(-12), prevEmotion),
-    text: { format: zodTextFormat(CustomerStateSchema, "customer_state") },
+    text: { format: zodTextFormat(customerStateSchemaFor(content.domain), "customer_state") },
   });
   const parsed = res.output_parsed;
   // 쉬운 설명: '잘한 행동' 태그는 코드로 한 번 더 거릅니다(사과하는 말이 실제로 있는지 등, flow.ts checkBehaviors)

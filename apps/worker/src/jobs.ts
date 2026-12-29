@@ -40,6 +40,14 @@ export async function evaluateSession(sessionId: string) {
     }
   }
 
+  // 쉬운 설명: 리더십(원온원 코칭) 상담은 여기서 채점하지 않습니다(2026-12-29). 이 채점은 CS 평가 기준이라 맞지 않고,
+  //   판도라(노트북)가 리더십 엑셀 평가표로 채점해 같은 evaluations 자리에 저장합니다. 상태는 '끝남'으로 남습니다.
+  const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
+  if (content.domain === "leadership") {
+    console.log(`[jobs] ${sessionId} 리더십 상담이라 기존 채점을 건너뜀(판도라가 채점)`);
+    return;
+  }
+
   const messages = await getMessages(sessionId);
   const learnerSeqs = new Set(messages.filter((m) => m.role === "learner").map((m) => m.seq));
   // 쉬운 설명: 수강생이 한마디도 하지 않은 대화는 평가하지 않습니다.
@@ -49,7 +57,6 @@ export async function evaluateSession(sessionId: string) {
   }
   await db.from("sessions").update({ status: "evaluating" }).eq("id", sessionId);
 
-  const content = await loadScenarioContent(session.scenario_id, session.scenario_version);
   const lines = messages.map((m) => ({ seq: m.seq, role: m.role, content: m.content }));
   // 쉬운 설명: 대화가 어떻게 끝났는지(연결·이관 포함)와 인계 메모도 함께 넘겨 평가에 반영합니다.
   const basePrompt = buildEvaluationPrompt(content, lines, session.mode, {

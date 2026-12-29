@@ -81,6 +81,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       history.filter((m) => m.role === "customer").map((m) => m.emotion),
       learnerTurns,
       session.current_emotion ?? content.persona.initialEmotion,
+      content.domain,
     );
     // 쉬운 설명: 지시문 끝에 '지금 고객 감정'(감정 점수별 말투·행동)을 붙이고,
     //   고객 용건이 이미 다 처리됐으면(마무리 신호 중) '이제 끝내세요'도 붙입니다.
@@ -92,6 +93,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         wrapUp: !!session.resolved_at,
         learnerTurns,
         rage,
+        domain: content.domain,
       });
     const learnerTurnsSinceWrapUp = session.resolved_at
       ? history.filter((m) => m.role === "learner" && Date.parse(m.created_at) > Date.parse(session.resolved_at!)).length
@@ -153,6 +155,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             handoffStatus: session.handoff?.status,
             rageStage: rage,
             customerText: reply,
+            domain: content.domain,
           });
           // DB 칸이 아직 없으면(SQL 실행 전) 기록만 건너뛰고 대화는 계속합니다.
           if (outcome.startWrapUp) {

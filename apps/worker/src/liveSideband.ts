@@ -19,7 +19,7 @@ import {
   createTurnBuffer,
   decideTurnOutcome,
   holdEmotionAfterInterruption,
-  INTERRUPTED_DIRECTIVE,
+  interruptedDirectiveFor,
   isBackchannel,
   markInterruptions,
   rageStageFor,
@@ -61,7 +61,7 @@ class LiveSidebandSession {
         if (this.interrupt !== "none") return;
         this.interrupt = "pending";
         // AI 고객에게 바로 알림 → 다음 답변 첫마디에서 말이 끊긴 것에 반응 (브라우저 방식과 같음)
-        this.append(INTERRUPTED_DIRECTIVE);
+        this.append(interruptedDirectiveFor(this.content.domain));
       },
     },
     CUSTOMER_IDLE_MS,
@@ -208,8 +208,8 @@ class LiveSidebandSession {
 
     // 쉬운 설명: 분노 경고 단계. 방금 고객 말을 만들 때 쓴 단계(종료 판단용)와, 다음 고객 말에 줄 단계(안내용).
     const earlier = history.filter((m) => m.role === "customer" && m.seq < customerMsg.seq).map((m) => m.emotion);
-    const rageUsed = rageStageFor(earlier, this.learnerTurns, this.content.persona.initialEmotion);
-    const rageNext = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion);
+    const rageUsed = rageStageFor(earlier, this.learnerTurns, this.content.persona.initialEmotion, this.content.domain);
+    const rageNext = rageStageFor([...earlier, state.emotion], this.learnerTurns, this.content.persona.initialEmotion, this.content.domain);
     const outcome = decideTurnOutcome({
       state,
       resolvedAt: this.resolvedAt,
@@ -219,6 +219,7 @@ class LiveSidebandSession {
       handoffStatus: this.handoffStatus,
       rageStage: rageUsed,
       customerText: text,
+      domain: this.content.domain,
     });
     if (outcome.startWrapUp) {
       this.resolvedAt = new Date().toISOString();
@@ -234,13 +235,14 @@ class LiveSidebandSession {
         rage: rageNext,
         wrapUp: Boolean(this.resolvedAt),
         liveHeader: true,
+        domain: this.content.domain,
       });
       const key = parts.join("\n\n");
       const shouldSend = state.emotion !== prevEmotion || rageNext !== "none" || outcome.startWrapUp;
       const changed = this.lastFeedback === null ? shouldSend : key !== this.lastFeedback;
       this.lastFeedback = key;
       if (changed) for (const p of parts) this.append(p);
-      this.append(buildTurnNote({ rage: rageNext, behaviors: state.behaviors }));
+      this.append(buildTurnNote({ rage: rageNext, behaviors: state.behaviors, domain: this.content.domain }));
     }
     if (outcome.handoffPending) {
       this.handoffStatus = "pending";

@@ -8,6 +8,7 @@
  *         아래 칸(잘한 점 등)은 그대로 씁니다.
  *         (2026-12-28) '내가 고친 말' 카드: 상담사가 리포트 전에 고친 말을 '원래 말 → 내가 고친 말 → 판도라(평가) 제안' 순서로
  *         보여 줍니다. 제안은 평가가 같은 줄을 '개선할 점'으로 골랐을 때만 나옵니다.
+ *         (2026-12-29) 리더십(원온원 코칭) 리포트는 윗부분을 leadership/CoachingReport 로 그리고, 대화 전문은 리더·구성원으로 표시합니다.
  * =====================
  */
 import Link from "next/link";
@@ -15,6 +16,7 @@ import {
   COMPETENCY_LABELS,
   END_REASON_LABELS,
   emotionLabel,
+  emotionLabelFor,
   getPandora,
   pandoraRecommendation,
   type EndReason,
@@ -23,6 +25,7 @@ import { effectiveScore, type ReportData } from "@/lib/report";
 import { Badge, Card, CardTitle } from "@/components/ui";
 import { CompetencyRadar, EmotionFlow } from "./Charts";
 import { customerEmotionLabel, PandoraBody, PandoraHeader } from "./PandoraSections";
+import { CoachingReport } from "@/components/leadership/CoachingReport";
 import { fmtDateTime } from "@/lib/format";
 import { StaffNotes } from "@/components/instructor/StaffNotes";
 
@@ -56,10 +59,14 @@ export function ReportView({
   // 쉬운 설명: 판도라 채점 결과면 평가표 항목·감정 온도 화면을, 아니면 기존 역량 점수 화면을 보여 줍니다.
   const pd = getPandora(res);
   const pdRec = pandoraRecommendation(res);
+  // 쉬운 설명: 리더십 시나리오면 대화 전문을 리더·구성원으로, 마음 상태 이름으로 보여 줍니다.
+  const lead = r.content.domain === "leadership";
 
   return (
     <div className="space-y-5">
-      {pd ? (
+      {pd?.format === "coaching" ? (
+        <CoachingReport r={r} pd={pd} score={score} overridden={overridden} staffView={staffView} anonymize={anonymize} />
+      ) : pd ? (
         <>
           <PandoraHeader r={r} pd={pd} score={score} overridden={overridden} staffView={staffView} anonymize={anonymize} />
           <PandoraBody pd={pd} messages={r.messages} />
@@ -286,10 +293,12 @@ export function ReportView({
               <div key={m.seq} className={`flex gap-3 rounded-md px-2 py-1 ${turning.has(m.seq) ? "bg-amber-50" : ""}`}>
                 <span className="w-8 shrink-0 text-right text-xs text-slate-400">#{m.seq}</span>
                 <span className={`w-14 shrink-0 font-medium ${m.role === "learner" ? "text-brand-600" : "text-slate-500"}`}>
-                  {m.role === "learner" ? (anonymize ? "상담원" : "나") : "고객"}
+                  {m.role === "learner" ? (anonymize ? (lead ? "리더" : "상담원") : "나") : lead ? "구성원" : "고객"}
                 </span>
                 <span className="flex-1">{m.content}</span>
-                {customerEmotionLabel(pd, m) && <span className="shrink-0 text-xs text-slate-400">{customerEmotionLabel(pd, m)}</span>}
+                {lead
+                  ? m.role === "customer" && m.emotion != null && <span className="shrink-0 text-xs text-slate-400">{emotionLabelFor("leadership", m.emotion)}</span>
+                  : customerEmotionLabel(pd, m) && <span className="shrink-0 text-xs text-slate-400">{customerEmotionLabel(pd, m)}</span>}
               </div>
             ))}
           </div>
