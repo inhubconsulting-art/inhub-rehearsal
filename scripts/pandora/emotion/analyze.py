@@ -196,6 +196,11 @@ def split_sentences(text: str) -> list[str]:
 
 
 def load_env() -> dict[str, str]:
+    """설정값(Supabase 주소·키, OpenAI 키 등) 읽기.
+
+    쉬운 설명 (2026-12-30): 노트북에서는 저장소 맨 위 .env 파일을 읽습니다(예전 그대로).
+    서버(구글 클라우드 VM)에서는 .env 파일 대신 서버 환경변수에 값을 넣으므로, 환경변수에 같은 이름이 있으면 그 값을 먼저 씁니다.
+    """
     env: dict[str, str] = {}
     path = ROOT / ".env"
     if path.exists():
@@ -203,6 +208,7 @@ def load_env() -> dict[str, str]:
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.split("=", 1)
                 env[k.strip()] = v.strip().strip('"').strip("'")
+    env.update({k: v for k, v in os.environ.items() if v})
     return env
 
 

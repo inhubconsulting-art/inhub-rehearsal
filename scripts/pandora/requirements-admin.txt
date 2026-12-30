@@ -1,0 +1,9 @@
+# ===== 쉬운 설명 =====
+# 무엇: 인터넷에 올리는 판도라 관리 페이지(admin.py, PANDORA_ADMIN_PUBLIC=1)에 필요한 파이썬 패키지 (2026-12-30).
+#   감정 분석·가명처리 AI 모델(torch·transformers)은 넣지 않습니다 → 서버가 가볍고 쌉니다.
+#   (관리 페이지가 불러오는 음성 분석 파일이 이 두 패키지를 맨 위에서 불러오기 때문에 필요합니다)
+# 언제: scripts/pandora/Dockerfile.admin 이 설치할 때. 전체 판도라(자동 채점, VM)는 requirements.txt.
+# 리뷰 포인트: 버전은 requirements.txt 와 같게 맞춥니다.
+# =====================
+numpy==2.4.6
+praat-parselmouth==0.4.7

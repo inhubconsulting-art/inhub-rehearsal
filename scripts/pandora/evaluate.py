@@ -1,7 +1,7 @@
 # ===== 쉬운 설명 =====
 # 무엇: 판도라 채점 시험 도구. 페르소나온 상담 대화를 받아
 #       ① 감정 분석(한국어 감정 모델, emotion/analyze.py 재사용) → ② 프롬프트 조립
-#       [고객사 평가표 엑셀(clients/<고객사>/평가표.xlsx)의 평가 기준 시트 + 판정 예시 시트(few-shot)
+#       [고객사 평가표 엑셀(Supabase 보관함, store.py)의 평가 기준 시트 + 판정 예시 시트(few-shot)
 #        + 시나리오 정답 정보 + 감정 분석 요약 + 대화]
 #       → ③ OpenAI 한 번 호출 → ④ 평가 리포트(평가표 항목 점수 + 잘한 점·개선점 등 + 감정 그래프·감정 해설)를 만듭니다.
 #       few-shot(판정 예시 시트) 효과를 보려고 '있음/없음' 두 가지로 채점해 나란히 비교할 수 있습니다.
@@ -16,7 +16,7 @@
 #   - DB 에 쓰는 것은 --session / --watch 뿐이고, 개인 연습·관리자 미리보기 상담만 씁니다(실제 교육 차수는 건드리지 않음).
 #     evaluations 표의 같은 자리(상담당 1개)에 저장하므로 웹 리포트 화면이 판도라 결과로 바뀝니다. prompt_version 이 'pandora-' 로 시작.
 #   - 평가표는 고객사마다 엑셀 1개입니다(2026-12-23 사용자 결정: md 평가표·공통 예시·고객사 예시를 겹쳐 넣던 방식은 삭제).
-#     엑셀은 pandora-local/clients/<고객사>/평가표.xlsx (노트북 전용, GitHub 에 안 올라감). 읽는 규칙은 xlsx_rubric.py.
+#     엑셀은 Supabase Storage pandora 버킷 + pandora_rubrics 표(store.py, 2026-12-30부터. 예전엔 노트북 pandora-local/clients). 읽는 규칙은 xlsx_rubric.py.
 #     어느 고객사 엑셀로 채점할지는 관리 페이지 ① 설정의 '채점할 고객사'(정식 엑셀이 있는 고객사만 고를 수 있음)로 정합니다.
 #     평가표_초안.xlsx(확인 전 초안)만 있는 고객사는 채점에 쓰지 않습니다(2026-12-23 사용자 결정: 대체 채점 없이 단순하게).
 #   - 점수는 평가표 단계(예: 5/3/1점) 중 하나만 허용합니다. AI가 다른 값을 주면 가까운 단계로 고치고 '고침' 표시를 남깁니다.
@@ -27,6 +27,9 @@
 #   - 순서: DB 에서 대화 읽기 → 감정 분석(원문, 노트북 안) → 가명처리(pii/mask.py, 노트북 안) → OpenAI 채점.
 #     OpenAI 로는 가명처리한 대화만 보냅니다(설정 pseudonymize 를 끄면 원문). DB 의 대화 원문은 바꾸지 않습니다.
 #     가명처리는 아직 보완 전입니다(경계가 덜 가려지거나 '금식' 같은 말을 이름으로 착각할 수 있음).
+#   - (2026-12-30) 구글 클라우드 VM에서도 돌 수 있게: Supabase 주소·키·OpenAI 키를 .env 파일 말고 서버 환경변수로도 읽고
+#     (emotion/analyze.py load_env), --watch 는 '최근 3일 안에 끝났는데 판도라 결과가 없는 상담'을 찾아 재시작 사이에 놓친 상담도 채점합니다.
+#     서버에 설치할 패키지 목록은 requirements.txt.
 # =====================
 from __future__ import annotations
 
@@ -53,17 +56,15 @@ import xlsx_rubric as xr  # noqa: E402  (엑셀 평가표 읽기·통화 만족�
 sys.path.insert(0, str(Path(__file__).resolve().parent / "voice"))
 import analyze_voice as av  # noqa: E402  (녹음 피치 분석, 2026-12-28)
 
+import store  # noqa: E402  (설정·평가표를 Supabase 에서 읽고 쓰는 한 곳, 2026-12-30)
+
 LOCAL = emo.ROOT / "pandora-local"
-# 쉬운 설명: 고객사 폴더. clients/<고객사>/평가표.xlsx (평가 기준 + 판정 예시가 한 파일).
-#   평가표_초안.xlsx 는 확인 전 초안이라 채점에 쓰지 않습니다(확정되면 이름을 평가표.xlsx 로 바꿈).
-CLIENTS_DIR = LOCAL / "clients"
-RUBRIC_XLSX = "평가표.xlsx"
-DRAFT_XLSX = "평가표_초안.xlsx"
+# 쉬운 설명 (2026-12-30): 고객사 평가표 엑셀(평가 기준 + 판정 예시가 한 파일)과 판도라 설정은 이제 Supabase 에 있습니다(store.py).
+#   정식 평가표(final)만 채점에 쓰고, 초안(draft)은 확인 전이라 채점에 쓰지 않습니다.
+#   예전 노트북 폴더(pandora-local/clients, settings.json)는 옮기기 전 백업으로만 남고 읽지 않습니다.
+#   Supabase 에 연결이 안 되면 노트북 파일로 대신 채점하지 않고 멈춥니다(2026-12-30 사용자 결정).
 # 쉬운 설명: 채점 모델 기본값. 판도라 관리 페이지(admin.py)의 설정 > .env 의 PANDORA_EVAL_MODEL > 이 값 순서로 정합니다.
 DEFAULT_MODEL = "gpt-5.4-mini"
-# 쉬운 설명: 판도라 설정 파일. 관리 페이지(scripts/pandora/admin.py)가 저장하고 채점 도구가 읽습니다.
-#   나중에 웹 관리자(DB)로 옮길 때는 load_settings() 만 DB 에서 읽도록 바꾸면 됩니다. 칸 이름도 DB 표와 같게 씁니다.
-SETTINGS_PATH = LOCAL / "settings.json"
 DEFAULT_SETTINGS = {
     "evalModel": "",  # 비어 있으면 .env 또는 DEFAULT_MODEL
     "emotionModels": ["m44", "m11"],  # emotion/analyze.py 의 MODELS key
@@ -79,40 +80,51 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _sx(fn, *args):
+    """store.py 호출. Supabase 문제면 이유를 알려 주고 멈춤(노트북 파일로 대신하지 않음)."""
+    try:
+        return fn(*args)
+    except store.StoreError as e:
+        raise SystemExit(f"판도라 설정·평가표를 Supabase 에서 다루지 못했습니다: {e}") from e
+
+
 def load_settings() -> dict:
-    """판도라 설정 읽기 (파일이 없거나 깨졌으면 기본값)."""
+    """판도라 설정 읽기 (Supabase app_settings 의 'pandora' 줄. 아직 없으면 기본값)."""
     data = dict(DEFAULT_SETTINGS)
-    if SETTINGS_PATH.exists():
-        try:
-            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            data.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
-        except (ValueError, OSError) as e:
-            print(f"※ 설정 파일을 읽지 못해 기본값을 씁니다: {e}", file=sys.stderr)
+    saved = _sx(store.get_settings)
+    if saved is None:
+        print("※ Supabase 에 판도라 설정이 아직 없어 기본값을 씁니다(migrate_to_supabase.py 로 옮기거나 관리 페이지에서 저장).", file=sys.stderr)
+    else:
+        data.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
     valid = {m["key"] for m in emo.MODELS}
     data["emotionModels"] = [k for k in data.get("emotionModels") or [] if k in valid] or list(DEFAULT_SETTINGS["emotionModels"])
     return data
 
 
-def save_settings(data: dict) -> dict:
+def save_settings(data: dict, actor: str | None = None) -> dict:
+    """설정 저장. 이 코드가 모르는 칸(다른 브랜치에서 추가한 칸 등)은 지우지 않고 그대로 둡니다.
+    actor = 바꾼 사람(관리 페이지 로그인 계정 id). 노트북에서 저장하면 비어 있습니다."""
     merged = {**DEFAULT_SETTINGS, **{k: v for k, v in data.items() if k in DEFAULT_SETTINGS}}
-    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    current = _sx(store.get_settings) or {}
+    _sx(store.put_settings, {**current, **merged}, actor)
     return merged
 
-# ---------- 고객사 평가표 (엑셀 1개) ----------
+# ---------- 고객사 평가표 (엑셀 1개, Supabase) ----------
 def list_clients() -> list[str]:
-    """고객사 폴더 이름 목록 (엑셀이 아직 없는 고객사도 포함)."""
-    if not CLIENTS_DIR.exists():
-        return []
-    return sorted(d.name for d in CLIENTS_DIR.iterdir() if d.is_dir() and not d.name.startswith(("_", ".")))
+    """평가표(정식 또는 초안)가 있는 고객사 이름 목록."""
+    return _sx(store.list_clients)
 
 
 def client_xlsx(name: str) -> Path:
-    return CLIENTS_DIR / name / RUBRIC_XLSX
+    """정식 평가표를 내려받아 둔 파일 경로 (없으면 멈춤 — has_excel 로 먼저 확인)."""
+    path = _sx(store.rubric_file, name, "final")
+    if path is None:
+        raise SystemExit(f"'{name}' 의 정식 평가표 엑셀이 Supabase 에 없습니다.")
+    return path
 
 
 def has_excel(name: str | None) -> bool:
-    return bool(name) and client_xlsx(name).exists()
+    return bool(name) and _sx(store.has_rubric, name, "final")
 
 
 def load_excel(path: Path, name: str) -> dict:
@@ -141,7 +153,7 @@ def load_for_client(client_name: str | None, settings: dict) -> dict:
     name = client_name or settings.get("defaultClient") or DEFAULT_SETTINGS["defaultClient"]
     if not has_excel(name):
         ready = ", ".join(c for c in list_clients() if has_excel(c)) or "없음"
-        raise SystemExit(f"'{name}' 의 평가표 엑셀이 없습니다: {client_xlsx(name)} (엑셀이 있는 고객사: {ready})")
+        raise SystemExit(f"'{name}' 의 정식 평가표 엑셀이 Supabase 에 없습니다 (엑셀이 있는 고객사: {ready})")
     return load_excel(client_xlsx(name), name)
 
 
@@ -154,7 +166,7 @@ def rubric_summary(rubric: dict) -> dict:
     """채점 결과에 함께 남기는 평가표 요약 (리포트 표·웹 결과에 씀). items 에 기본 항목 전체를 담음."""
     return {
         "name": rubric_label(rubric),
-        "file": f"clients/{rubric['name']}/{RUBRIC_XLSX}",
+        "file": store.rubric_path(rubric["name"], "final"),  # Supabase pandora 버킷 안 경로
         "format": "excel",
         "items": rubric["allItems"],
         "adjustments": rubric["adjustments"],
@@ -854,7 +866,7 @@ tr.sum th, tr.sum td { border-top:2px solid var(--line); }
 <title>판도라 평가 리포트 시험</title>
 <style>{emo.report_css()}{extra_css}</style></head><body>
 <h1>판도라 평가 리포트 시험</h1>
-<p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 <b>{esc(rb["name"])}</b> (pandora-local/{esc(rb["file"])})<br>
+<p class="note">{created:%Y-%m-%d %H:%M} (한국 시간) · 채점 모델 {esc(model)} · 평가표 <b>{esc(rb["name"])}</b> (Supabase pandora/{esc(rb["file"])})<br>
 {score_line}<br>
 감정 그래프: 44감정·11감정 모델 평균, 회색 점선은 페르소나온 실습 중 감정(참고).</p>
 {"".join(sections)}
@@ -1153,18 +1165,37 @@ def score_session(
     return result
 
 
+def watch_lookback_days() -> float:
+    """쉬운 설명: 자동 채점이 거슬러 올라가 확인하는 기간(일). 서버 환경변수 PANDORA_WATCH_LOOKBACK_DAYS 로 바꿀 수 있고, 기본 3일."""
+    raw = os.environ.get("PANDORA_WATCH_LOOKBACK_DAYS") or emo.load_env().get("PANDORA_WATCH_LOOKBACK_DAYS") or "3"
+    try:
+        return max(0.01, float(raw))
+    except ValueError:
+        return 3.0
+
+
 def watch(interval: int = 10) -> None:
-    """새로 끝난 연습·미리보기 상담을 찾아 자동으로 채점·저장. 시작 15분 전 이후에 끝난 상담만 봅니다."""
+    """새로 끝난 연습·미리보기 상담을 찾아 자동으로 채점·저장.
+
+    쉬운 설명 (2026-12-30): 예전에는 '켠 시점 15분 전' 이후에 끝난 상담만 봐서, 꺼져 있던 동안 끝난 상담을 놓쳤습니다.
+    이제는 매번 '최근 N일(기본 3일) 안에 끝났는데 판도라 결과가 아직 없는 상담'을 찾습니다.
+    그래서 서버(VM)가 재시작되거나 노트북을 잠깐 꺼도 그 사이 상담까지 채점합니다. N일보다 오래된 상담은 관리 페이지에서 직접 채점합니다.
+    """
     settings = load_settings()
     models = emo.Models(settings["emotionModels"])
     client = openai_client()
-    since = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    days = watch_lookback_days()
     tries: dict[str, int] = {}
-    print(f"자동 채점 시작: {interval}초마다 새로 끝난 연습 상담을 확인해요. (감정 모델을 바꾸면 자동 채점을 껐다 켜 주세요)", file=sys.stderr)
+    print(
+        f"자동 채점 시작: {interval}초마다 최근 {days:g}일 안에 끝났는데 판도라 채점이 안 된 연습 상담을 확인해요. "
+        "(감정 모델을 바꾸면 자동 채점을 껐다 켜 주세요)",
+        file=sys.stderr,
+    )
     while True:
         try:
+            since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
             todo = [
-                s for s in list_sessions(limit=20, since=since)
+                s for s in list_sessions(limit=100, since=since)
                 if not s["pandora"]
                 and (s["status"] in ("ended", "evaluating", "evaluated") or (s["status"] == "failed" and (s["turns"] or 0) > 0))
                 and tries.get(s["id"], 0) < 2
@@ -1186,7 +1217,7 @@ def main() -> None:
     ap.add_argument("--recent", type=int, help="DB의 최근 텍스트 연습 대화 N개")
     ap.add_argument("--file", help="대화 JSON 파일: [{seq, role, content}] 또는 {title, lines}")
     ap.add_argument("--fewshot", choices=["both", "on", "off"], default="both", help="few-shot 예시: 있음/없음 비교(both), 있음만(on), 없음만(off)")
-    ap.add_argument("--client", help="고객사 이름 (clients/<이름>/평가표.xlsx 로 채점). 없으면 설정의 '채점할 고객사'")
+    ap.add_argument("--client", help="고객사 이름 (Supabase 에 올린 그 고객사 정식 평가표로 채점). 없으면 설정의 '채점할 고객사'")
     ap.add_argument("--model", help="채점 모델 (없으면 설정 → .env → 기본값)")
     ap.add_argument("--session", help="상담 id 하나를 채점해 웹 리포트(DB)에 저장 (개인 연습·미리보기만, --client 없으면 설정의 채점할 고객사)")
     ap.add_argument("--no-save", action="store_true", help="--session 과 함께: DB 에 저장하지 않고 노트북 리포트만")

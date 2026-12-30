@@ -1,0 +1,24 @@
+# ===== 쉬운 설명 =====
+# 무엇: 판도라 관리 페이지(admin.py)를 Railway 같은 서버에 올리는 설치 설명서 (2026-12-30).
+#   가벼운 패키지만 설치하고(requirements-admin.txt), 인터넷 버전(PANDORA_ADMIN_PUBLIC=1, 로그인 필요)으로 켭니다.
+# 언제: Railway 서비스 'pandora-admin' 이 배포할 때. Railway 변수 RAILWAY_DOCKERFILE_PATH=scripts/pandora/Dockerfile.admin
+#   빌드 기준 폴더는 저장소 맨 위입니다(경로를 노트북과 같게 /app/scripts/pandora 로 맞춰야 코드가 저장소 위치를 찾음).
+# 리뷰 포인트:
+#   - 판도라 코드(.py)만 복사합니다. 노트북 전용 폴더(pandora-local, .venv)·.env 는 복사하지 않습니다.
+#   - Supabase 주소·키는 Railway 변수로 넣습니다: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
+#   - 포트는 Railway 가 PORT 변수로 알려 줍니다(admin.py 가 읽음).
+# =====================
+FROM python:3.11-slim
+
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PANDORA_ADMIN_PUBLIC=1
+
+COPY scripts/pandora/requirements-admin.txt scripts/pandora/
+RUN pip install --no-cache-dir -r scripts/pandora/requirements-admin.txt
+
+COPY scripts/pandora/*.py scripts/pandora/
+COPY scripts/pandora/emotion/*.py scripts/pandora/emotion/
+COPY scripts/pandora/pii/*.py scripts/pandora/pii/
+COPY scripts/pandora/voice/*.py scripts/pandora/voice/
+
+CMD ["python", "scripts/pandora/admin.py"]
