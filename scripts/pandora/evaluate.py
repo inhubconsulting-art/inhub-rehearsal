@@ -30,6 +30,11 @@
 #   - (2026-12-30) 구글 클라우드 VM에서도 돌 수 있게: Supabase 주소·키·OpenAI 키를 .env 파일 말고 서버 환경변수로도 읽고
 #     (emotion/analyze.py load_env), --watch 는 '최근 3일 안에 끝났는데 판도라 결과가 없는 상담'을 찾아 재시작 사이에 놓친 상담도 채점합니다.
 #     서버에 설치할 패키지 목록은 requirements.txt.
+#   - (2026-12-31) 통화 녹음 올리기: 관리 페이지에서 올린 녹음(pandora_uploads)도 --watch 가 채점합니다(score_upload).
+#     순서: 녹음 받기 → 국내 전사 회사(stt.py, 설정 sttProvider)로 글+화자 → 처음 말한 사람 = 상담원
+#     → 가명처리 → 녹음 원본 바로 삭제 → 감정 분석(가린 글) → 고른 고객사 평가표로 채점 → 리포트를 Supabase 에 저장.
+#     DB·리포트에는 가명처리한 글만 남습니다. 시나리오가 없으므로 대화 내용만으로 채점하고, 음성과 전달력은 잠정 점수입니다.
+#     혼자 시험: scripts/pandora/.venv/bin/python scripts/pandora/evaluate.py --upload <올린 녹음 번호>
 # =====================
 from __future__ import annotations
 
@@ -57,6 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "voice"))
 import analyze_voice as av  # noqa: E402  (녹음 피치 분석, 2026-12-28)
 
 import store  # noqa: E402  (설정·평가표를 Supabase 에서 읽고 쓰는 한 곳, 2026-12-30)
+import stt  # noqa: E402  (음성 → 글, 국내 전사 회사, 2026-12-31)
 
 LOCAL = emo.ROOT / "pandora-local"
 # 쉬운 설명 (2026-12-30): 고객사 평가표 엑셀(평가 기준 + 판정 예시가 한 파일)과 판도라 설정은 이제 Supabase 에 있습니다(store.py).
@@ -77,13 +83,15 @@ DEFAULT_SETTINGS = {
     #   highSemitones: 평소보다 몇 반음 높으면 '한 톤 높음' / flatSemitones: 높낮이 변화 폭이 몇 반음 미만이면 '딱딱'
     #   fastCharsPerSec: 1초에 몇 글자 넘게 말하면 '빠름'
     "voice": dict(av.DEFAULT_VOICE_SETTINGS),
+    # 쉬운 설명 (2026-12-31): 올린 통화 녹음을 글로 바꿀 회사. rtzr = 리턴제로, clova = 네이버 CLOVA Speech (stt.py)
+    "sttProvider": stt.DEFAULT_PROVIDER,
 }
 
 
-def _sx(fn, *args):
+def _sx(fn, *args, **kwargs):
     """store.py 호출. Supabase 문제면 이유를 알려 주고 멈춤(노트북 파일로 대신하지 않음)."""
     try:
-        return fn(*args)
+        return fn(*args, **kwargs)
     except store.StoreError as e:
         raise SystemExit(f"판도라 설정·평가표를 Supabase 에서 다루지 못했습니다: {e}") from e
 
@@ -1165,6 +1173,74 @@ def score_session(
     return result
 
 
+# ---------- 올린 통화 녹음 채점 (2026-12-31) ----------
+UPLOAD_SCENARIO = "# 시나리오 정보\n(실제 통화 녹음이라 시나리오 정보가 없습니다. 대화 내용만으로 판단하세요.)"
+UPLOAD_MAX_TRIES = 2
+
+
+def _transcribe_upload(row: dict, settings: dict) -> list[dict]:
+    """녹음 → 글(가명처리) → DB 저장 → 녹음 원본 삭제. 가명처리한 대화 줄을 돌려줍니다."""
+    import tempfile
+
+    provider = settings.get("sttProvider") or stt.DEFAULT_PROVIDER
+    store.update_upload(row["id"], status="transcribing", stt_provider=provider, error=None)
+    with tempfile.TemporaryDirectory(prefix="pandora-upload-") as tmp:
+        audio = Path(tmp) / "audio.mp3"
+        audio.write_bytes(store.upload_audio(row["audio_path"]))
+        print(f"  음성 → 글 ({stt.PROVIDERS.get(provider, provider)})…", file=sys.stderr)
+        lines = stt.to_lines(stt.transcribe(audio, provider))
+    if not lines:
+        raise SystemExit("녹음에서 말소리를 찾지 못했어요.")
+    conv = {"lines": lines}
+    pseudonymize(conv, settings)  # 원문 글은 이 함수 안에서만 쓰고 저장하지 않음
+    masked = [{**l, "content": m["content"]} for l, m in zip(lines, conv["sendLines"])]
+    store.update_upload(row["id"], transcript=masked, audio_path=None)
+    store.delete_objects([row["audio_path"]])  # 쉬운 설명: 글로 바꿨으니 녹음 원본은 바로 지움 (2026-12-31 결정)
+    print(f"  글로 바꿈: {len(masked)}줄 · 가명처리 {conv['pii']['count']}곳 · 녹음 원본 삭제", file=sys.stderr)
+    return masked
+
+
+def score_upload(models: emo.Models, client, row: dict) -> dict | None:
+    """올린 녹음 하나: (글이 없으면) 전사·가명처리 → 감정 분석 → 고른 고객사 평가표로 채점 → 결과·리포트 저장."""
+    settings = load_settings()
+    model = resolve_model(None, settings)
+    tries = (row.get("tries") or 0) + 1
+    store.update_upload(row["id"], tries=tries, rescore=False, error=None)
+    try:
+        full = store.get_upload(row["id"], with_transcript=True) or row
+        lines = full.get("transcript") or _transcribe_upload(full, settings)
+        rubric = load_for_client(full["client_name"], settings)
+        store.update_upload(row["id"], status="scoring")
+        # 쉬운 설명: 이미 가명처리한 글이라 다시 가리지 않고 그대로 채점 AI에 보냄. 리포트에도 가린 글만 나옴
+        conv = {"id": row["id"], "title": full["title"], "lines": lines, "sendLines": lines}
+        learner_seqs = {l["seq"] for l in lines if l["role"] == "learner"}
+        if not learner_seqs or len(learner_seqs) == len(lines):
+            raise SystemExit("상담원과 고객이 나뉘지 않았어요(한 사람 목소리만 있음). 녹음을 확인해 주세요.")
+        print(f"감정 분석: {full['title']}", file=sys.stderr)
+        er = emo.analyze_conversation(models, conv)
+        ev = evaluate(client, model, conv, UPLOAD_SCENARIO, emotion_block(models, er), True, rubric, None)
+        result = web_result(ev, emotion_for_web(models, er), learner_seqs)
+        created = datetime.now(emo.KST)
+        pii_note = {"on": bool(settings.get("pseudonymize", True)), "count": 0, "items": []}
+        html_text = render(models, [{"id": row["id"], "title": full["title"], "lines": lines, "pii": pii_note, "emotion": er, "variants": [("few-shot 있음", ev)]}], created, model)
+        report_path = store.save_upload_report(row["id"], html_text)
+        store.update_upload(
+            row["id"], status="done", result=result, total_score=result["totalScore"], grade=result["grade"], report_path=report_path, error=None
+        )
+        print(f"  - {full['title']}: {ev['totalScore']}점 {ev['grade']} · 평가표 {rubric_label(rubric)} ({ev['meta']['seconds']}초)", file=sys.stderr)
+        return result
+    except (Exception, SystemExit) as e:
+        last = tries >= UPLOAD_MAX_TRIES
+        fresh = store.get_upload(row["id"]) or {}
+        fields = {"status": "failed" if last else "queued", "error": str(e)[:500]}
+        if last and fresh.get("audio_path"):
+            # 쉬운 설명: 끝내 실패하면 녹음 원본을 남기지 않음 (다시 하려면 다시 올림)
+            store.delete_objects([fresh["audio_path"]])
+            fields["audio_path"] = None
+        store.update_upload(row["id"], **fields)
+        raise
+
+
 def watch_lookback_days() -> float:
     """쉬운 설명: 자동 채점이 거슬러 올라가 확인하는 기간(일). 서버 환경변수 PANDORA_WATCH_LOOKBACK_DAYS 로 바꿀 수 있고, 기본 3일."""
     raw = os.environ.get("PANDORA_WATCH_LOOKBACK_DAYS") or emo.load_env().get("PANDORA_WATCH_LOOKBACK_DAYS") or "3"
@@ -1209,6 +1285,16 @@ def watch(interval: int = 10) -> None:
                     print(f"  ※ 채점 실패 ({tries[s['id']]}/2회): {e}", file=sys.stderr)
         except Exception as e:
             print(f"※ 상담 목록을 읽지 못함 (잠시 뒤 다시 시도): {e}", file=sys.stderr)
+        # 쉬운 설명 (2026-12-31): 관리 페이지에서 올린 통화 녹음도 채점
+        try:
+            for row in store.uploads_todo(UPLOAD_MAX_TRIES):
+                print(f"[{datetime.now(emo.KST):%H:%M:%S}] 올린 녹음 발견: {row['title']}", file=sys.stderr)
+                try:
+                    score_upload(models, client, row)
+                except (Exception, SystemExit) as e:  # 하나가 실패해도 감시는 계속
+                    print(f"  ※ 녹음 채점 실패: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"※ 올린 녹음 목록을 읽지 못함 (잠시 뒤 다시 시도): {e}", file=sys.stderr)
         time.sleep(interval)
 
 
@@ -1221,11 +1307,18 @@ def main() -> None:
     ap.add_argument("--model", help="채점 모델 (없으면 설정 → .env → 기본값)")
     ap.add_argument("--session", help="상담 id 하나를 채점해 웹 리포트(DB)에 저장 (개인 연습·미리보기만, --client 없으면 설정의 채점할 고객사)")
     ap.add_argument("--no-save", action="store_true", help="--session 과 함께: DB 에 저장하지 않고 노트북 리포트만")
-    ap.add_argument("--watch", action="store_true", help="새로 끝난 연습 상담을 자동으로 채점해 DB 에 저장 (Ctrl+C 로 멈춤)")
+    ap.add_argument("--watch", action="store_true", help="새로 끝난 연습 상담·올린 녹음을 자동으로 채점해 DB 에 저장 (Ctrl+C 로 멈춤)")
+    ap.add_argument("--upload", help="관리 페이지에서 올린 통화 녹음 하나를 채점 (번호)")
     args = ap.parse_args()
     settings = load_settings()
     if args.watch:
         return watch()
+    if args.upload:
+        row = store.get_upload(args.upload.strip())
+        if not row:
+            raise SystemExit("올린 녹음을 찾지 못했습니다.")
+        score_upload(emo.Models(settings["emotionModels"]), openai_client(), row)
+        return
     if args.session:
         score_session(emo.Models(settings["emotionModels"]), openai_client(), args.session.strip(), args.model, save=not args.no_save, arg_client=args.client)
         return

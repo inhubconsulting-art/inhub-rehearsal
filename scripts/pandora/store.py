@@ -15,6 +15,8 @@
 #   - (2026-12-30) 인터넷에 올린 관리 페이지의 로그인 확인(sign_in, is_pandora_admin)도 여기서 합니다.
 #     페르소나온 계정(이메일·비밀번호)으로 로그인하되, pandora_admins 목록에 있는 사람만 통과
 #     (판도라 권한은 페르소나온 권한과 별도, SQL: 20261230010000_pandora_admins.sql).
+#   - (2026-12-31) 통화 녹음 올리기: pandora_uploads 표 + pandora 보관함 uploads/<번호>/ (SQL: 20261231000000_pandora_uploads.sql).
+#     녹음 파일은 글로 바꾸자마자 지우고, 리포트(가명처리한 글만)는 uploads/<번호>/report.html 에 남깁니다.
 # =====================
 from __future__ import annotations
 
@@ -77,12 +79,15 @@ def _rest(method: str, path: str, data=None, prefer: str = "return=minimal"):
 
 
 # ---------- Storage (Google Cloud Storage 로 옮길 때 이 묶음만 바꿈) ----------
-def _storage_put(path: str, data: bytes) -> None:
+XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _storage_put(path: str, data: bytes, ctype: str = XLSX_TYPE) -> None:
     _request(
         "POST",
         f"/storage/v1/object/{BUCKET}/{urllib.parse.quote(path)}",
         data,
-        {"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "x-upsert": "true"},
+        {"Content-Type": ctype, "x-upsert": "true"},
     )
 
 
@@ -243,3 +248,92 @@ def is_pandora_admin(user_id: str) -> bool:
             raise StoreError("Supabase 에 판도라 관리 권한 표가 없습니다. supabase/migrations/20261230010000_pandora_admins.sql 를 먼저 실행해 주세요.") from e
         raise
     return bool(rows)
+
+
+# ---------- 통화 녹음 올리기 (2026-12-31) ----------
+UPLOADS_SQL = "supabase/migrations/20261231000000_pandora_uploads.sql"
+UPLOAD_COLS = "id,client_name,title,audio_seconds,status,stt_provider,swapped,rescore,total_score,grade,report_path,error,tries,created_at,updated_at"
+
+
+def _uploads_rest(method: str, path: str, data=None, prefer: str = "return=minimal"):
+    try:
+        return _rest(method, path, data, prefer)
+    except StoreError as e:
+        if "pandora_uploads" in str(e) or "does not exist" in str(e):
+            raise StoreError(f"Supabase 에 녹음 올리기 표가 없습니다. {UPLOADS_SQL} 를 먼저 실행해 주세요.") from e
+        raise
+
+
+def create_upload(client_name: str, title: str, audio: bytes, seconds: float, actor: str | None = None) -> str:
+    """녹음 1개 등록: 표에 한 줄(상태 '대기') 만들고 → 보관함에 녹음(mp3) 저장. 새 번호를 돌려줍니다."""
+    row = _uploads_rest(
+        "POST",
+        "pandora_uploads",
+        {"client_name": client_name, "title": title[:120], "audio_seconds": seconds, "created_by": actor},
+        prefer="return=representation",
+    )[0]
+    path = f"uploads/{row['id']}/audio.mp3"
+    try:
+        _storage_put(path, audio, "audio/mpeg")
+    except StoreError:
+        _uploads_rest("DELETE", f"pandora_uploads?id=eq.{row['id']}")
+        raise
+    _uploads_rest("PATCH", f"pandora_uploads?id=eq.{row['id']}", {"audio_path": path})
+    return row["id"]
+
+
+def list_uploads(limit: int = 50) -> list[dict]:
+    return _uploads_rest("GET", f"pandora_uploads?select={UPLOAD_COLS}&order=created_at.desc&limit={limit}", prefer="") or []
+
+
+def get_upload(upload_id: str, with_transcript: bool = False) -> dict | None:
+    if not re.match(r"^[0-9a-fA-F-]{36}$", upload_id or ""):
+        return None
+    cols = UPLOAD_COLS + ",audio_path" + (",transcript" if with_transcript else "")
+    rows = _uploads_rest("GET", f"pandora_uploads?select={cols}&id=eq.{upload_id}", prefer="")
+    return rows[0] if rows else None
+
+
+def update_upload(upload_id: str, **fields) -> None:
+    _uploads_rest("PATCH", f"pandora_uploads?id=eq.{upload_id}", {**fields, "updated_at": datetime.now().astimezone().isoformat()})
+
+
+def uploads_todo(max_tries: int = 2) -> list[dict]:
+    """채점할 녹음: 새로 올라왔거나(대기) '다시 채점'을 누른 것 중 실패가 max_tries 번 미만인 것 (먼저 올린 것부터)."""
+    rows = _uploads_rest(
+        "GET",
+        f"pandora_uploads?select={UPLOAD_COLS},audio_path&or=(status.eq.queued,rescore.is.true)&tries=lt.{max_tries}&order=created_at.asc",
+        prefer="",
+    )
+    return rows or []
+
+
+def upload_audio(path: str) -> bytes:
+    return _storage_get(path)
+
+
+def delete_objects(paths: list[str]) -> None:
+    if paths:
+        _storage_delete(paths)
+
+
+def save_upload_report(upload_id: str, html_text: str) -> str:
+    path = f"uploads/{upload_id}/report.html"
+    _storage_put(path, html_text.encode("utf-8"), "text/html; charset=utf-8")
+    return path
+
+
+def upload_report(upload_id: str) -> bytes | None:
+    row = get_upload(upload_id)
+    if not row or not row.get("report_path"):
+        return None
+    return _storage_get(row["report_path"])
+
+
+def delete_upload(upload_id: str) -> None:
+    """올린 녹음 지우기: 보관함의 녹음·리포트 파일과 표의 줄을 모두 지움."""
+    row = get_upload(upload_id)
+    if not row:
+        return
+    delete_objects([p for p in (row.get("audio_path"), row.get("report_path")) if p])
+    _uploads_rest("DELETE", f"pandora_uploads?id=eq.{upload_id}")

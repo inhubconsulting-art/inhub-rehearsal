@@ -25,6 +25,10 @@
 #     · 무거운 기능(채점 시험·상담 하나 채점·자동 채점 스위치·노트북 리포트)은 꺼 둡니다 → 나중에 구글 클라우드 VM 에 부탁하는 방식으로 연결.
 #     · 노트북에서 그냥 켜면(이 환경변수 없음) 예전처럼 로그인 없이 모든 기능이 됩니다(127.0.0.1 에서만 열림).
 #     · 서버 설치: scripts/pandora/Dockerfile.admin (가벼운 패키지만, requirements-admin.txt)
+#   - (2026-12-31) 📞 통화 녹음 채점: 녹음 파일을 올리고 평가표(고객사)를 고르면, 서버에서 작게 줄여(stt.compress)
+#     Supabase 'pandora' 보관함 + pandora_uploads 표에 '대기'로 넣습니다. 실제 전사·채점은 판도라 자동 채점(--watch)이 합니다.
+#     목록에서 리포트 보기 · 상담원/고객 바꾸기(다시 채점) · 다시 채점 · 삭제. 인터넷 버전에서도 쓸 수 있습니다.
+#     녹음 원본은 글로 바꾸자마자 지우고, 표·리포트에는 가명처리한 글만 남습니다.
 # =====================
 from __future__ import annotations
 
@@ -46,6 +50,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate as ev  # noqa: E402  (설정 읽기/쓰기·경로를 채점 도구와 함께 씀)
+import stt  # noqa: E402  (녹음 줄이기·전사 회사 목록, 2026-12-31)
 
 # 쉬운 설명: 인터넷 버전이면 모든 주소에서 받고(서버 안), 노트북이면 이 노트북에서만 열립니다.
 PUBLIC = os.environ.get("PANDORA_ADMIN_PUBLIC") == "1"
@@ -69,6 +74,10 @@ KNOWN_EVAL_MODELS = [ev.DEFAULT_MODEL]
 NAME_RE = re.compile(r"^[0-9A-Za-z가-힣 _\-]{1,40}$")
 # 쉬운 설명: 엑셀 올리기 크기 한도 (대표님 평가표는 약 0.1MB)
 MAX_XLSX_BYTES = 20 * 1024 * 1024
+# 쉬운 설명: 통화 녹음 올리기 크기 한도 (wav 로 약 2시간 반). 서버에서 mp3 로 줄여 저장하므로 보관함에는 훨씬 작게 들어갑니다.
+MAX_AUDIO_BYTES = 300 * 1024 * 1024
+MIN_AUDIO_SECONDS = 5
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 # ---------- 채점 실행 (한 번에 하나) ----------
 job_lock = threading.Lock()
@@ -336,6 +345,42 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    # ---------- 통화 녹음 올리기 (2026-12-31) ----------
+    def upload_audio(self, q: dict):
+        """녹음 파일(요청 본문 그대로) → 작게 줄이기(mp3) → Supabase 보관함 + 표에 '대기'로 등록."""
+        import tempfile
+
+        client = (q.get("client") or [""])[0].strip()
+        name = (q.get("name") or ["녹음"])[0].strip() or "녹음"
+        if not ev.has_excel(client):
+            return self.send_json({"error": "평가표 엑셀이 있는 고객사를 골라 주세요."}, 400)
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > MAX_AUDIO_BYTES:
+            return self.send_json({"error": f"녹음 파일이 비어 있거나 너무 커요({MAX_AUDIO_BYTES // 1024 // 1024}MB 이하)."}, 400)
+        stem, _, ext = name.rpartition(".")
+        ext = ext.lower() if re.match(r"^[A-Za-z0-9]{1,5}$", ext or "") and stem else "bin"
+        title = re.sub(r"[\x00-\x1f]", "", stem or name)[:120] or "녹음"
+        with tempfile.TemporaryDirectory(prefix="pandora-up-") as tmp:
+            src, dst = Path(tmp) / f"in.{ext}", Path(tmp) / "audio.mp3"
+            left = n
+            with src.open("wb") as f:
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left > 0:
+                return self.send_json({"error": "녹음 파일을 끝까지 받지 못했어요. 다시 올려 주세요."}, 400)
+            try:
+                seconds = stt.compress(src, dst)
+            except stt.SttError as e:
+                return self.send_json({"error": str(e)}, 400)
+            if seconds < MIN_AUDIO_SECONDS:
+                return self.send_json({"error": "녹음이 너무 짧아요(5초 이상)."}, 400)
+            uid = ev._sx(ev.store.create_upload, client, title, dst.read_bytes(), seconds, self.actor())
+        return self.send_json({"ok": True, "id": uid, "seconds": seconds})
+
     # 쉬운 설명 (2026-12-30): 설정·평가표가 Supabase 로 옮겨져서, Supabase 에 문제가 있으면 화면에 이유를 보여 줍니다
     #   (예: SQL 을 아직 실행하지 않음, 인터넷 끊김). 예전처럼 응답 없이 멈추지 않게 합니다.
     def do_GET(self):
@@ -372,6 +417,7 @@ class Handler(BaseHTTPRequestHandler):
                     "watcher": {"running": False, "log": []} if PUBLIC else {"running": watcher_running(), "log": watcher["log"][-60:]},
                     "web": PUBLIC,
                     "user": (self.user() or {}).get("email"),
+                    "sttProviders": [{"key": k, "label": v} for k, v in stt.PROVIDERS.items()],
                 }
             )
         if u.path == "/api/sessions":
@@ -412,6 +458,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(path.read_bytes())
             return
+        if u.path == "/api/uploads":
+            return self.send_json({"uploads": ev._sx(ev.store.list_uploads)})
+        m = re.match(r"^/uploads/([0-9a-fA-F\-]{36})/report\.html$", u.path)
+        if m:
+            data = ev._sx(ev.store.upload_report, m.group(1))
+            if data:
+                return self.send(200, data, "text/html; charset=utf-8")
+            return self.send_json({"error": "리포트가 아직 없어요."}, 404)
         m = re.match(r"^/reports/([0-9\-]+)/report\.html$", u.path)
         if m:
             path = REPORTS_DIR / m.group(1) / "report.html"
@@ -424,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.same_origin():
             return self.send_json({"error": "허용되지 않은 요청"}, 403)
         u = urllib.parse.urlparse(self.path)
+        if u.path == "/api/upload":
+            return self.upload_audio(urllib.parse.parse_qs(u.query))
         try:
             body = self.read_json()
         except ValueError:
@@ -440,6 +496,9 @@ class Handler(BaseHTTPRequestHandler):
             client = str(body.get("defaultClient", "")).strip()
             if not ev.has_excel(client):
                 return self.send_json({"error": "채점할 고객사를 골라 주세요(평가표 엑셀이 있는 고객사만 고를 수 있어요)."}, 400)
+            provider = str(body.get("sttProvider", "")).strip() or stt.DEFAULT_PROVIDER
+            if provider not in stt.PROVIDERS:
+                return self.send_json({"error": "녹음 전사 회사를 골라 주세요."}, 400)
             reasoning = str(body.get("evalReasoning", "")).strip()
             if reasoning not in ("", "none", "low", "medium", "high"):
                 return self.send_json({"error": "생각 깊이는 기본·none·low·medium·high 중에서 골라 주세요."}, 400)
@@ -450,6 +509,7 @@ class Handler(BaseHTTPRequestHandler):
                 defaultClient=client,
                 pseudonymize=bool(body.get("pseudonymize", True)),
                 evalReasoning=reasoning,
+                sttProvider=provider,
             )
             return self.send_json({"ok": True, "settings": saved})
 
@@ -525,6 +585,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "이미 채점 중입니다."}, 409)
                 job.update(running=True, log=[f"[{datetime.now():%H:%M:%S}] 상담 채점 → 웹 리포트 저장: {sid}"], report=None, ok=None, started=datetime.now().isoformat())
                 threading.Thread(target=run_job, args=(["--session", sid],), daemon=True).start()
+            return self.send_json({"ok": True})
+
+        if u.path in ("/api/upload-swap", "/api/upload-rescore", "/api/upload-delete"):
+            # 쉬운 설명 (2026-12-31): 올린 녹음 — 상담원/고객 바꾸기(글은 그대로, 역할만 바꿔 다시 채점) · 다시 채점 · 삭제
+            uid = str(body.get("id", "")).strip()
+            row = ev._sx(ev.store.get_upload, uid, True) if UUID_RE.match(uid) else None
+            if not row:
+                return self.send_json({"error": "올린 녹음을 찾지 못했어요."}, 404)
+            busy = row["status"] in ("transcribing", "scoring") or row.get("rescore")
+            if u.path == "/api/upload-delete":
+                if busy:
+                    return self.send_json({"error": "채점 중이라 지금은 지울 수 없어요. 끝난 뒤 다시 해 주세요."}, 409)
+                ev._sx(ev.store.delete_upload, uid)
+                return self.send_json({"ok": True})
+            if busy or row["status"] == "queued":
+                return self.send_json({"error": "이미 채점을 기다리거나 채점 중이에요."}, 409)
+            if not row.get("transcript"):
+                return self.send_json({"error": "글로 바꾸기 전에 실패해서 녹음이 남아 있지 않아요. 녹음을 다시 올려 주세요."}, 400)
+            fields = {"rescore": True, "tries": 0, "status": "queued", "error": None}
+            if u.path == "/api/upload-swap":
+                flip = {"learner": "customer", "customer": "learner"}
+                fields["transcript"] = [{**l, "role": flip.get(l["role"], l["role"])} for l in row["transcript"]]
+                fields["swapped"] = not row.get("swapped")
+            ev._sx(ev.store.update_upload, uid, **fields)
             return self.send_json({"ok": True})
 
         if u.path == "/api/watch":
@@ -604,6 +688,9 @@ details.help .step { font-weight:600; }
   <table>
     <tr><th style="width:150px">칸</th><th>할 수 있는 것</th></tr>
     <tr><td>▶ 연습 상담 → 웹 리포트</td><td><b>자동 채점</b>을 켜 두면 새로 끝난 연습 상담을 알아서 채점해 웹 리포트 화면에 올려요. 목록의 <b>판도라 채점 / 다시 채점</b> 버튼으로 상담 하나만 채점할 수도 있어요. 이 페이지를 끄면 자동 채점도 꺼져요.</td></tr>
+    <tr><td>📞 통화 녹음 채점</td><td>통화 녹음 파일을 올리고 <b>평가표(고객사)</b>를 고르면, 판도라가 글로 바꿔(국내 전사 회사) <b>처음 말한 사람을 상담원</b>으로 보고 채점해요. 결과는 같은 칸의 목록에서 봐요.
+      상담원·고객이 뒤바뀌었으면 <b>상담원/고객 바꾸기</b>를 누르면 다시 채점해요. 녹음 원본은 글로 바꾸자마자 지워지고, 가명처리한 글만 남아요.
+      <b>고객사 실제 녹음은 고객사 동의(교육·AI 분석 목적, 전사 업체 위탁)가 있을 때만</b> 올려 주세요.</td></tr>
     <tr><td>① 설정</td><td><b>채점 모델</b>, <b>감정 분석 모델</b>, <b>채점할 고객사</b>(자동 채점·상담 채점에 쓰는 고객사 · 정식 엑셀이 있는 고객사만), <b>생각 깊이</b>, <b>가명처리</b>를 고르고 <b>설정 저장</b>.
       가명처리를 켜면 감정 분석은 원문으로 하고, 채점 AI(OpenAI)에는 이름·번호 등을 [이름1]처럼 가린 대화만 보내요. DB의 대화 원문은 바뀌지 않아요.</td></tr>
     <tr><td>② 고객사 (평가표 엑셀)</td><td>고객사마다 <b>평가표 엑셀 1개</b>를 올려요. 엑셀 안에 평가 기준과 판정 예시(채점 예시)가 함께 들어 있어요. 검사 결과와 AI에게 보내는 글을 볼 수 있어요.</td></tr>
@@ -658,6 +745,17 @@ details.help .step { font-weight:600; }
   <div class="bar"><span class="msg" id="sessMsg"></span><button onclick="loadSessions()">목록 새로고침</button></div>
 </section>
 
+<section id="secUpload">
+  <h2>📞 통화 녹음 채점 <span class="muted">(녹음 올리기 → 글로 바꾸기 → 평가표로 채점)</span></h2>
+  <div class="warn">⚠️ 고객사 <b>실제 통화 녹음</b>은 고객사 동의(교육·AI 분석 목적, 전사 업체 위탁)가 있을 때만 올려 주세요. 녹음 원본은 글로 바꾸자마자 지워지고, 이름·번호를 가린 글만 남아요.</div>
+  <label class="row">평가표 <span><select id="upClient"></select> <span class="muted">이 고객사의 평가표 엑셀로 채점해요</span></span></label>
+  <label class="row">녹음 파일 <span><input type="file" id="upFile" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.aac,.wma"> <span class="muted">wav·mp3·m4a 등, 300MB 이하</span></span></label>
+  <div class="muted">처음 말한 사람을 <b>상담원</b>으로 봐요. 채점은 판도라 자동 채점이 켜져 있을 때 진행돼요(3~4분 통화 기준 약 1분). 시나리오 정보가 없어 대화 내용만으로 채점하고, '음성과 전달력'은 잠정 점수예요.</div>
+  <div class="bar"><span class="msg" id="upMsg"></span><button class="primary" id="upBtn" onclick="uploadAudio()">녹음 올리기</button></div>
+  <table class="sess"><thead><tr><th>올린 시각</th><th>이름</th><th>평가표</th><th>길이</th><th>상태</th><th>결과</th><th></th></tr></thead><tbody id="upRows"><tr><td colspan="7" class="muted">불러오는 중…</td></tr></tbody></table>
+  <div class="bar"><span class="msg" id="upListMsg"></span><button onclick="loadUploads()">목록 새로고침</button></div>
+</section>
+
 <section>
   <h2>① 설정</h2>
   <label class="row">채점 모델
@@ -669,6 +767,7 @@ details.help .step { font-weight:600; }
   <label class="row">채점할 고객사 <span><select id="defaultClient"></select> <span class="muted">이 고객사의 평가표 엑셀로 채점해요 (정식 엑셀이 있는 고객사만 보여요)</span></span></label>
   <label class="row">생각 깊이 <span><select id="evalReasoning"><option value="">모델 기본값</option><option value="none">none</option><option value="low">low (추천)</option><option value="medium">medium</option><option value="high">high</option></select>
     <span class="muted">높일수록 점수가 덜 흔들리지만 느리고 비싸요 (12/22 시험: low 약 20초·흔들림 8점, high 약 2분 20초·3점)</span></span></label>
+  <label class="row">녹음 전사 <span><select id="sttProvider"></select> <span class="muted">📞 올린 통화 녹음을 글로 바꿀 국내 회사 (키는 서버 환경변수)</span></span></label>
   <label class="row">가명처리 <span><label class="switch"><input type="checkbox" id="pseudonymize"> 채점 AI에 보내기 전에 이름·번호 등을 가리기</label> <span class="muted">(시험 단계 · '금식' 같은 말을 이름으로 착각할 수 있어요)</span></span></label>
   <div class="bar"><span class="msg" id="setMsg"></span><button class="primary" onclick="saveSettings()">설정 저장</button></div>
 </section>
@@ -740,6 +839,7 @@ function renderClients() {
   // 쉬운 설명: 채점할 고객사·채점 실행 고객사는 정식 엑셀이 있는 고객사 중에서만 고름 (초안만 있는 고객사는 안 보임)
   fillSelect($('defaultClient'), withExcel, state.settings.defaultClient);
   fillSelect($('runClient'), withExcel, withExcel.includes($('runClient').value) ? $('runClient').value : state.settings.defaultClient);
+  fillSelect($('upClient'), withExcel, withExcel.includes($('upClient').value) ? $('upClient').value : state.settings.defaultClient);
   showRunRubric();
 }
 function renderReports() {
@@ -765,6 +865,8 @@ async function load() {
   $('evalModel').value = state.settings.evalModel;
   $('pseudonymize').checked = state.settings.pseudonymize !== false;
   $('evalReasoning').value = state.settings.evalReasoning || '';
+  $('sttProvider').innerHTML = state.sttProviders.map((p) => '<option value="' + p.key + '">' + p.label + '</option>').join('');
+  $('sttProvider').value = state.settings.sttProvider || 'rtzr';
   $('evalModels').innerHTML = state.knownEvalModels.map((m) => '<option value="' + m + '">').join('');
   $('emoChecks').innerHTML = state.emotionModels.map((m) =>
     '<label title="' + m.about + '"><input type="checkbox" value="' + m.key + '"' + (state.settings.emotionModels.includes(m.key) ? ' checked' : '') + '> ' + m.short + '</label>').join('');
@@ -851,7 +953,7 @@ async function deleteClient() {
 async function saveSettings() {
   try {
     const emotionModels = [...document.querySelectorAll('#emoChecks input:checked')].map((i) => i.value);
-    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, pseudonymize: $('pseudonymize').checked, evalReasoning: $('evalReasoning').value });
+    const r = await api('/api/settings', { evalModel: $('evalModel').value.trim(), emotionModels, defaultClient: $('defaultClient').value, pseudonymize: $('pseudonymize').checked, evalReasoning: $('evalReasoning').value, sttProvider: $('sttProvider').value });
     state.settings = r.settings; flash('setMsg', '저장했어요', true); renderClients();
   } catch (e) { flash('setMsg', e.message, false); }
 }
@@ -910,7 +1012,64 @@ setInterval(async () => {
   state = await api('/api/state'); renderWatcher();
   if (state.watcher.log.length !== lastLogLen) { lastLogLen = state.watcher.log.length; loadSessions(); }
 }, 3000);
-load().then(() => { if (!state.web) { renderWatcher(); loadSessions(); } });
+// --- 📞 통화 녹음 채점 (2026-12-31) ---
+const UP_STATUS = { queued: '채점 대기', transcribing: '글로 바꾸는 중', scoring: '채점 중', done: '완료', failed: '실패' };
+let upPolling = null;
+function kst(iso) { return new Date(iso).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
+function mmss(sec) { sec = Math.round(sec || 0); return Math.floor(sec / 60) + '분 ' + (sec % 60) + '초'; }
+async function uploadAudio() {
+  const f = $('upFile').files[0], client = $('upClient').value;
+  if (!client) return flash('upMsg', '평가표(고객사)를 골라 주세요', false);
+  if (!f) return flash('upMsg', '녹음 파일을 골라 주세요', false);
+  if (!confirm("'" + f.name + "'을(를) '" + client + "' 평가표로 채점할까요?\n고객사 실제 녹음이면 고객사 동의가 있는지 확인해 주세요.")) return;
+  $('upBtn').disabled = true; flash('upMsg', '올리는 중… (큰 파일은 1~2분 걸려요)', true);
+  try {
+    const res = await fetch('/api/upload?client=' + encodeURIComponent(client) + '&name=' + encodeURIComponent(f.name), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '올리지 못했어요');
+    flash('upMsg', '올렸어요 (' + mmss(data.seconds) + ') · 판도라가 곧 채점해요', true); $('upFile').value = '';
+    loadUploads();
+  } catch (e) { flash('upMsg', e.message, false); }
+  finally { $('upBtn').disabled = false; }
+}
+function upButton(text, fn, cls) { const b = document.createElement('button'); b.textContent = text; if (cls) b.className = cls; b.onclick = fn; b.style.marginRight = '4px'; return b; }
+async function upAction(path, id, ask) {
+  if (ask && !confirm(ask)) return;
+  try { await api(path, { id }); loadUploads(); } catch (e) { flash('upListMsg', e.message, false); }
+}
+async function loadUploads() {
+  try {
+    const r = await api('/api/uploads'); const body = $('upRows'); body.innerHTML = '';
+    if (!r.uploads.length) body.innerHTML = '<tr><td colspan="7" class="muted">아직 올린 녹음이 없어요</td></tr>';
+    let busy = false;
+    for (const x of r.uploads) {
+      const tr = document.createElement('tr');
+      const working = x.status === 'queued' || x.status === 'transcribing' || x.status === 'scoring';
+      busy = busy || working;
+      let st = UP_STATUS[x.status] || x.status;
+      if (x.status === 'queued' && x.error) st += ' (다시 시도)';
+      tr.append(td(kst(x.created_at)), td(x.title), td(x.client_name), td(mmss(x.audio_seconds)), td(st + (x.swapped ? ' · 상담원/고객 바꿈' : '')));
+      const res = document.createElement('td');
+      if (x.status === 'done') {
+        const a = document.createElement('a'); a.href = '/uploads/' + x.id + '/report.html'; a.target = '_blank';
+        a.textContent = x.total_score + '점 ' + x.grade + ' · 리포트'; res.appendChild(a);
+      } else if (x.error) { res.className = 'muted'; res.textContent = x.error; }
+      tr.appendChild(res);
+      const act = document.createElement('td');
+      if (!working) {
+        if (x.status === 'done' || x.status === 'failed') {
+          act.appendChild(upButton('상담원/고객 바꾸기', () => upAction('/api/upload-swap', x.id, '상담원과 고객을 바꿔서 다시 채점할까요?')));
+          act.appendChild(upButton('다시 채점', () => upAction('/api/upload-rescore', x.id)));
+        }
+        act.appendChild(upButton('삭제', () => upAction('/api/upload-delete', x.id, "'" + x.title + "' 녹음의 결과·리포트를 지울까요? (되살릴 수 없어요)"), 'danger'));
+      }
+      tr.appendChild(act); body.appendChild(tr);
+    }
+    flash('upListMsg', busy ? '채점 진행 중 · 5초마다 새로고침' : '', true);
+    clearTimeout(upPolling); if (busy) upPolling = setTimeout(loadUploads, 5000);
+  } catch (e) { flash('upListMsg', e.message, false); }
+}
+load().then(() => { loadUploads(); if (!state.web) { renderWatcher(); loadSessions(); } });
 </script></body></html>"""
 
 

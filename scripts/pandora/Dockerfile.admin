@@ -7,11 +7,15 @@
 #   - 판도라 코드(.py)만 복사합니다. 노트북 전용 폴더(pandora-local, .venv)·.env 는 복사하지 않습니다.
 #   - Supabase 주소·키는 Railway 변수로 넣습니다: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
 #   - 포트는 Railway 가 PORT 변수로 알려 줍니다(admin.py 가 읽음).
+#   - (2026-12-31) 통화 녹음 올리기: 올린 녹음을 작게 줄이려고 ffmpeg 를 설치합니다(stt.compress).
+#     전사·채점은 이 서버가 아니라 판도라 자동 채점(노트북/VM)이 하므로 전사 회사 키는 여기 넣지 않아도 됩니다.
 # =====================
 FROM python:3.11-slim
 
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PANDORA_ADMIN_PUBLIC=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/pandora/requirements-admin.txt scripts/pandora/
 RUN pip install --no-cache-dir -r scripts/pandora/requirements-admin.txt
