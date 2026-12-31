@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { browserClient } from "@/lib/supabase/client";
 import { uniqueTopic } from "@/lib/realtime";
+import { speedReport } from "@/lib/speedClient";
 
 /** 평가 생성 대기 화면: 평가가 저장되거나 세션 상태가 바뀌면 새로고침 (PRD L-30) */
 export function ReportWaiting({ sessionId }: { sessionId: string }) {
@@ -27,12 +28,14 @@ export function ReportWaiting({ sessionId }: { sessionId: string }) {
       )
       .subscribe();
     const t = setInterval(() => setElapsed((e) => e + 1), 1000);
+    const shownAt = Date.now(); // 쉬운 설명(12/31): 'AI 코치가 분석하고 있어요'가 떠 있던 시간 기록
     // 실시간 연결이 끊긴 경우를 대비한 주기적 새로고침
     const poll = setInterval(() => router.refresh(), 10000);
     return () => {
       supabase.removeChannel(ch);
       clearInterval(t);
       clearInterval(poll);
+      speedReport("리포트: 판도라 채점 기다림", Date.now() - shownAt);
     };
   }, [sessionId, router]);
 

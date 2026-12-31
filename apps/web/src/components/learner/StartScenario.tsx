@@ -20,6 +20,7 @@ import { Button, ErrorText } from "@/components/ui";
 import { BriefingCard } from "@/components/learner/BriefingCard";
 import { BaselineReader, type BaselineResult } from "@/components/learner/BaselineReader";
 import { uploadRecordingPiece } from "@/lib/recordingClient";
+import { speedMark, speedReport } from "@/lib/speedClient";
 
 /** 시작 전 브리핑을 다시 보여 주는 시간(초) */
 const READ_SECONDS = 15;
@@ -130,6 +131,8 @@ export function StartScenario({
     if (busy) return;
     setBusy(true);
     setError(null);
+    speedMark("연결하기(카운트다운 끝)"); // 쉬운 설명(12/31): 연결 → 실습 화면까지 걸린 시간 기록
+    const t0 = Date.now();
     const url = preview ? `/api/scenarios/${scenarioId}/preview` : practice ? "/api/practice/sessions" : "/api/sessions";
     const body = preview ? { mode } : practice ? { scenarioId, mode } : { cohortId, scenarioId, mode };
     const res = await fetch(url, {
@@ -138,12 +141,14 @@ export function StartScenario({
       body: JSON.stringify(body),
     }).catch(() => null);
     const json = res ? ((await res.json().catch(() => ({}))) as { sessionId?: string; error?: string }) : {};
+    speedReport("연결하기: 상담 만들기(서버)", Date.now() - t0);
     if (!res?.ok || !json.sessionId) {
       setBusy(false);
       setCountdown(null);
       return setError(json.error ?? "연결하지 못했습니다. 다시 시도해 주세요.");
     }
     // 쉬운 설명: 평소 목소리 3문장을 이 상담의 녹음 보관함에 올린 뒤 통화로 넘어감 (최대 8초 기다림, 실패해도 진행)
+    const t1 = Date.now();
     if (needBaseline && baseline) {
       const sid = json.sessionId;
       await Promise.race([
@@ -152,6 +157,7 @@ export function StartScenario({
         ),
         new Promise((r) => setTimeout(r, 8000)),
       ]);
+      speedReport("연결하기: 평소 목소리 3문장 올리기", Date.now() - t1);
     }
     router.push(`/learn/session/${json.sessionId}`);
   }

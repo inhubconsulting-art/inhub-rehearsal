@@ -8,11 +8,13 @@
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import { publicEnv } from "@/lib/env";
+import { speedFetch } from "@/lib/speed";
 
 /** 로그인한 사용자 권한(RLS)으로 동작하는 서버용 클라이언트 */
 export async function createClient() {
   const cookieStore = await cookies();
   return createServerClient(publicEnv.supabaseUrl, publicEnv.supabaseAnonKey, {
+    global: { fetch: speedFetch("서버") }, // 쉬운 설명(12/31): 로그인 확인 시간 기록 (lib/speed.ts)
     cookies: {
       getAll() {
         return cookieStore.getAll();
