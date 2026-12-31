@@ -29,6 +29,7 @@ import { HandoffDialog } from "./HandoffDialog";
 import { useVoiceCall } from "./useVoiceCall";
 import { useCallRecorder } from "./useCallRecorder";
 import { uniqueTopic } from "@/lib/realtime";
+import { speedMark, speedReport } from "@/lib/speedClient";
 
 export interface ChatLine {
   seq: number;
@@ -88,7 +89,11 @@ export function Conversation(props: {
     if (endedRef.current) return;
     endedRef.current = true;
     // 녹음 중이면 마지막 조각까지 올린 뒤 넘어감 (최대 몇 초)
-    void stopRecorder().finally(() => router.replace(`/learn/report/${sessionId}`));
+    const t0 = Date.now();
+    void stopRecorder().finally(() => {
+      speedReport("대화 종료: 마지막 녹음 올리기", Date.now() - t0);
+      router.replace(`/learn/report/${sessionId}`);
+    });
   }, [router, sessionId, stopRecorder]);
 
   /** 종료 이유를 안내하고 3.5초 뒤 리포트로 이동 (한 번만) */
@@ -184,11 +189,14 @@ export function Conversation(props: {
       if (ending) return;
       selfEndingRef.current = true;
       setEnding(true);
+      speedMark(reason === "time_limit" ? "시간 끝 자동 종료" : "대화 종료 버튼"); // 쉬운 설명(12/31): 종료 → 다음 화면까지 시간 기록
+      const t0 = Date.now();
       await fetch(`/api/sessions/${sessionId}/end`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason }),
       }).catch(() => {});
+      speedReport("대화 종료: 상담 끝내기(서버)", Date.now() - t0);
       goReport();
     },
     [ending, goReport, sessionId],

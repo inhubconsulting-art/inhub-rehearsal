@@ -10,6 +10,7 @@
  */
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { speedFetch } from "@/lib/speed";
 
 const PUBLIC_PATHS = ["/login", "/auth", "/privacy", "/terms"];
 /** 프로필 완성 확인이 끝난 사용자 id 를 담아 두는 쿠키 */
@@ -23,6 +24,7 @@ export async function middleware(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      global: { fetch: speedFetch("문지기") }, // 쉬운 설명(12/31): 문지기의 로그인 확인 시간 기록 (lib/speed.ts)
       cookies: {
         getAll() {
           return request.cookies.getAll();

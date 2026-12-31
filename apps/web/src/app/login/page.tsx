@@ -18,6 +18,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { browserClient } from "@/lib/supabase/client";
 import { track } from "@/lib/track";
+import { speedMark, speedReport } from "@/lib/speedClient";
 import { LoginShowcase } from "@/components/LoginShowcase";
 import { LogoMark } from "@/components/LogoMark";
 import { isValidEmail, suggestEmailFix } from "@/lib/email";
@@ -111,7 +112,10 @@ function LoginForm() {
     const supabase = browserClient();
     try {
       if (mode === "login") {
+        speedMark("로그인 버튼"); // 쉬운 설명(12/31): 로그인 → 첫 화면까지 걸린 시간 기록
+        const t0 = Date.now();
         const { error } = await supabase.auth.signInWithPassword({ email: emailTrim, password });
+        speedReport("로그인: 계정 확인(Supabase)", Date.now() - t0);
         if (error) throw new Error("이메일 또는 비밀번호가 올바르지 않습니다.");
       } else if (mode === "reset") {
         const { error } = await supabase.auth.resetPasswordForEmail(emailTrim, {

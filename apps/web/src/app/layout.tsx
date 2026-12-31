@@ -7,6 +7,7 @@
  */
 import type { Metadata } from "next";
 import "./globals.css";
+import { SpeedReporter } from "@/components/SpeedReporter";
 
 export const metadata: Metadata = {
   title: "인허브 리허설",
@@ -22,7 +23,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css"
         />
       </head>
-      <body className="min-h-screen antialiased">{children}</body>
+      <body className="min-h-screen antialiased">
+        {children}
+        {/* 쉬운 설명(12/31): 화면이 뜨기까지 걸린 시간 기록 (테스트 주소에서만) */}
+        <SpeedReporter />
+      </body>
     </html>
   );
 }

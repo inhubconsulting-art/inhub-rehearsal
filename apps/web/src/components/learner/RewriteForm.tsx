@@ -13,6 +13,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import clsx from "clsx";
 import { useToast } from "@/components/Toast";
+import { speedMark } from "@/lib/speedClient";
 import { Button, Card } from "@/components/ui";
 
 interface Line {
@@ -36,6 +37,7 @@ export function RewriteForm({ sessionId, lines }: { sessionId: string; lines: Li
   async function submit() {
     if (changed.length === 0) return;
     setBusy(true);
+    speedMark("고쳐 보기 → 리포트 보기 버튼"); // 쉬운 설명(12/31): 리포트 화면까지 걸린 시간 기록
     const res = await fetch(`/api/sessions/${sessionId}/rewrites`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
